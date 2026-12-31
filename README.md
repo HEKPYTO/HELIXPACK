@@ -1,6 +1,7 @@
 # HelixPack
 
 ![version](https://img.shields.io/badge/version-0.1.0-blue)
+![Rust](https://img.shields.io/badge/Rust-1.88-orange)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 HelixPack is a lossless, seekable archive for FASTA and FASTQ files. It preserves every input byte,
@@ -118,16 +119,44 @@ cargo deny check
 ./scripts/check-c-abi.sh
 ```
 
+## Packaging
+
+Release v0.1.0 includes Linux x86-64 and macOS arm64 archives with the binary, static library,
+C header, manual page, shell completions, `README.md`, `LICENSE`, and SPDX SBOM. Each archive has a
+matching `.sha256` checksum file.
+
 ## Documentation
 
-- [src/README.md](src/README.md): source module map.
-- [tests/README.md](tests/README.md): test layout and golden vectors.
-- [scripts/README.md](scripts/README.md): corpus, determinism, benchmark, fuzz, and C ABI scripts.
-- [benches/README.md](benches/README.md): committed FASTA and FASTQ benchmark baseline and commands.
-- [include/README.md](include/README.md): C ABI functions and status codes.
-- [man/README.md](man/README.md): manual page source and installation path.
-- [completions/README.md](completions/README.md): Bash, Zsh, and Fish completion files.
-- [fuzz/README.md](fuzz/README.md): fuzz targets and local runner.
+| Document | Contents |
+|---|---|
+| [`src/README.md`](src/README.md) | Source module map |
+| [`tests/README.md`](tests/README.md) | Test layout and golden vectors |
+| [`scripts/README.md`](scripts/README.md) | Corpus, determinism, benchmark, fuzz, and C ABI scripts |
+| [`benches/README.md`](benches/README.md) | Committed FASTA and FASTQ benchmark baseline and commands |
+| [`include/README.md`](include/README.md) | C ABI functions and status codes |
+| [`man/README.md`](man/README.md) | Manual page source and installation path |
+| [`completions/README.md`](completions/README.md) | Bash, Zsh, and Fish completion files |
+| [`fuzz/README.md`](fuzz/README.md) | Fuzz targets and local runner |
+
+## Support and compatibility
+
+- Build requires Rust 1.88 or newer with Cargo.
+- Release workflows build and test Linux x86-64 and macOS arm64 targets. Other targets are not built by the release workflow.
+- No Python or JavaScript runtime is required.
+
+## Versioning and upgrading
+
+HelixPack releases follow Semantic Versioning 2.0.0. The archive header carries its own major and minor format version; format v1 is version 1.0.
+
+Upgrade by replacing the binary. HelixPack stores no configuration or state directory.
+
+## Reporting bugs and privacy
+
+Report bugs in the repository issue tracker. Include the HelixPack version, operating system, and a minimal input or archive that reproduces the problem.
+
+### Telemetry
+
+HelixPack collects no telemetry, no analytics, and no crash reports. The CLI makes no network calls.
 
 ## License
 

@@ -23,7 +23,7 @@ jobs:
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: FUZZ_SECONDS=300 ./scripts/check-fuzz.sh
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: |

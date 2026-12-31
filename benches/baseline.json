@@ -1,0 +1,48 @@
+{
+  "cpu": "13th Gen Intel(R) Core(TM) i9-13900K",
+  "ram_bytes": 33386418176,
+  "threads": 4,
+  "runs": 5,
+  "input": {
+    "accession": "NC_000913.3",
+    "file": "NC_000913.3.fa",
+    "bytes": 4708035,
+    "sha256": "6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7"
+  },
+  "commands": {
+    "helixpack_compress": "target/release/helixpack compress -t 4 -o helixpack.hlx NC_000913.3.fa",
+    "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
+    "gzip_compress": "gzip -9 -c NC_000913.3.fa",
+    "gzip_decompress": "gzip -dc gzip.gz",
+    "zstd_compress": "zstd -19 -q -c NC_000913.3.fa",
+    "zstd_decompress": "zstd -dq -c zstd.zst",
+    "genz_compress": "genz compress --checksum -f -t 4 -o genz.genz NC_000913.3.fa",
+    "genz_decompress": "genz decompress -f -o genz.out genz.genz"
+  },
+  "results": {
+    "helixpack": {
+      "archive_bytes": 1160678,
+      "ratio": 4.0563,
+      "compress_ms": 93,
+      "decompress_ms": 127
+    },
+    "gzip": {
+      "archive_bytes": 1387088,
+      "ratio": 3.3942,
+      "compress_ms": 7187,
+      "decompress_ms": 25
+    },
+    "zstd": {
+      "archive_bytes": 1315192,
+      "ratio": 3.5797,
+      "compress_ms": 3705,
+      "decompress_ms": 7
+    },
+    "genz": {
+      "archive_bytes": 1160727,
+      "ratio": 4.0561,
+      "compress_ms": 8,
+      "decompress_ms": 4
+    }
+  }
+}

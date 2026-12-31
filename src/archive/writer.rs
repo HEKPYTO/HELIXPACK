@@ -145,12 +145,21 @@ fn write_generic<R: Read, W: Write>(
     hasher: &mut blake3::Hasher,
     total_stored: &mut u64,
 ) -> Result<u64, Error> {
+    let kind = ContentKind::Generic;
     let mut block = Vec::with_capacity(BLOCK_TARGET);
     block.extend_from_slice(first);
     let mut total_raw = 0u64;
     loop {
         if block.len() == BLOCK_TARGET {
-            write_raw_block(output, &block, total_raw, entries, hasher, total_stored)?;
+            write_block(
+                kind,
+                output,
+                &block,
+                total_raw,
+                entries,
+                hasher,
+                total_stored,
+            )?;
             total_raw = total_raw
                 .checked_add(block.len() as u64)
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -165,7 +174,15 @@ fn write_generic<R: Read, W: Write>(
         }
     }
     if !block.is_empty() {
-        write_raw_block(output, &block, total_raw, entries, hasher, total_stored)?;
+        write_block(
+            kind,
+            output,
+            &block,
+            total_raw,
+            entries,
+            hasher,
+            total_stored,
+        )?;
         total_raw = total_raw
             .checked_add(block.len() as u64)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -182,6 +199,7 @@ fn write_fasta<R: Read, W: Write>(
     hasher: &mut blake3::Hasher,
     total_stored: &mut u64,
 ) -> Result<u64, Error> {
+    let kind = ContentKind::Fasta;
     let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
     let mut block = Vec::new();
     let mut line = Vec::new();
@@ -209,7 +227,15 @@ fn write_fasta<R: Read, W: Write>(
             });
         }
         if !block.is_empty() && block.len() + line.len() > BLOCK_TARGET {
-            write_raw_block(output, &block, flushed_bytes, entries, hasher, total_stored)?;
+            write_block(
+                kind,
+                output,
+                &block,
+                flushed_bytes,
+                entries,
+                hasher,
+                total_stored,
+            )?;
             flushed_bytes = flushed_bytes
                 .checked_add(block.len() as u64)
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -221,7 +247,15 @@ fn write_fasta<R: Read, W: Write>(
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
     }
     if !block.is_empty() {
-        write_raw_block(output, &block, flushed_bytes, entries, hasher, total_stored)?;
+        write_block(
+            kind,
+            output,
+            &block,
+            flushed_bytes,
+            entries,
+            hasher,
+            total_stored,
+        )?;
         flushed_bytes = flushed_bytes
             .checked_add(block.len() as u64)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -238,7 +272,8 @@ fn write_fasta<R: Read, W: Write>(
     Ok(read_bytes)
 }
 
-fn write_raw_block<W: Write>(
+fn write_block<W: Write>(
+    kind: ContentKind,
     output: &mut W,
     raw: &[u8],
     source_offset: u64,
@@ -247,17 +282,19 @@ fn write_raw_block<W: Write>(
     total_stored: &mut u64,
 ) -> Result<(), Error> {
     hasher.update(raw);
-    let len = raw.len() as u64;
+    let (codec_id, stored) = codec::encode_block(kind, raw);
+    let raw_len = raw.len() as u64;
+    let stored_len = stored.len() as u64;
     let entry = crate::format::BlockEntry {
         source_offset,
-        raw_len: len,
-        stored_len: len,
-        crc32c: crc32c::crc32c(raw),
-        codec_id: codec::CODEC_RAW,
+        raw_len,
+        stored_len,
+        crc32c: crc32c::crc32c(&stored),
+        codec_id,
     };
-    output.write_all(raw)?;
+    output.write_all(&stored)?;
     *total_stored = total_stored
-        .checked_add(len)
+        .checked_add(stored_len)
         .ok_or(Error::InvalidLayout("stored length overflow"))?;
     entries.push(entry);
     Ok(())

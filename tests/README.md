@@ -5,6 +5,9 @@
   thread-count determinism, and multi-block FASTA splitting.
 - [cli.rs](cli.rs) exercises compress, decompress, test, and info through the binary, including atomic
   output behavior on corrupt input and usage versus I/O exit codes.
+- [codec.rs](codec.rs) pins the exact FASTA stream codec payload for a uniform block, covers raw
+  fallback, padding bits, RNA alphabet selection, malformed payload rejection, varint boundaries, and
+  a roundtrip corpus with FASTA record extraction.
 - [vectors](vectors) holds the committed golden inputs and archives.
 
 ## Golden vectors

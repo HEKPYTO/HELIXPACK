@@ -11,3 +11,11 @@ unless `HELIXPACK_BIN` is set.
   output remains after a failed decompress.
 - `check-determinism.sh`: builds a FASTA input larger than the 8 MiB block target, compresses it with
   1, 4, and 8 threads, compares the archive bytes, then verifies and roundtrips the result.
+- `bench.sh`: builds the release binary and the GenZ reference binary, times minimum-of-five
+  compress and decompress runs for helixpack, gzip -9, zstd -19, and GenZ checksum on the pinned
+  E. coli FASTA, verifies every output byte-exactly, writes `benches/baseline.json`, and prints the
+  comparison table.
+- `check-bench.sh`: runs the release binary on E. coli and fails when the archive is larger than the
+  baseline, GenZ, or zstd size, or when archive size regresses by more than 5 percent. It prints the
+  timing ratio against the committed baseline on the matching CPU. Set `BENCH_STRICT_TIME=1` to fail
+  when compress or decompress time regresses by more than 5 percent on that CPU.

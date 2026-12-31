@@ -37,6 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
       - run: cargo build --release --locked
+      - run: ./scripts/check-c-abi.sh
       - run: ./scripts/fetch-ecoli.sh
       - run: ./scripts/roundtrip-corpus.sh
       - run: ./scripts/check-determinism.sh

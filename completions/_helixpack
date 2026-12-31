@@ -1,0 +1,57 @@
+#compdef helixpack
+
+_helixpack() {
+    local -a commands
+    commands=(
+        'compress:create an archive'
+        'decompress:verify and restore original bytes'
+        'test:verify checksums, digest, and record index'
+        'info:print archive metadata'
+        'list:list records'
+        'extract:extract one record'
+    )
+    _arguments -C \
+        '1:command:->command' \
+        '*::arg:->args'
+    case "$state" in
+        command)
+            _describe 'command' commands
+            ;;
+        args)
+            case "$words[1]" in
+                compress)
+                    _arguments \
+                        '-t[worker threads]:threads:' \
+                        '--threads[worker threads]:threads:' \
+                        '-o[output path]:output:_files' \
+                        '--output[output path]:output:_files' \
+                        '1:input:_files'
+                    ;;
+                decompress)
+                    _arguments \
+                        '-o[output path]:output:_files' \
+                        '--output[output path]:output:_files' \
+                        '1:input:_files'
+                    ;;
+                test|list)
+                    _arguments '1:input:_files'
+                    ;;
+                info)
+                    _arguments \
+                        '--json[machine-readable output]' \
+                        '1:input:_files'
+                    ;;
+                extract)
+                    _arguments \
+                        '--record[record name]:name:' \
+                        '--ordinal[zero-based record ordinal]:ordinal:' \
+                        '-o[output path]:output:_files' \
+                        '--output[output path]:output:_files' \
+                        '--stdout[write record to stdout]' \
+                        '1:input:_files'
+                    ;;
+            esac
+            ;;
+    esac
+}
+_helixpack "$@"

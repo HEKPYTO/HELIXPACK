@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use helixpack::format::{FOOTER_LEN, decode_footer};
 
@@ -51,6 +52,18 @@ fn cli_roundtrip_test_and_info() {
     assert!(stdout.contains("content_kind: fasta"));
     assert!(stdout.contains("original_bytes: 304"));
     assert!(stdout.contains("records: 4"));
+
+    let output = run(&["info", "--json", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid json output");
+    assert_eq!(json["format"], "helixpack v1.0");
+    assert_eq!(json["content_kind"], "fasta");
+    assert_eq!(json["original_bytes"], 304);
+    assert_eq!(json["archive_bytes"], 541);
+    assert_eq!(json["blocks"], 1);
+    assert_eq!(json["records"], 4);
+    assert_eq!(json["digest"].as_str().map(str::len), Some(64));
 
     let output = run(&["list", archive.to_str().expect("path")]);
     assert!(output.status.success());
@@ -390,6 +403,40 @@ fn cli_corruption_sweep_fails_without_partial_output() {
         assert_eq!(output.status.code(), Some(1), "extract truncation {length}");
         assert!(!extracted_out.exists());
     }
+}
+
+#[test]
+fn cli_list_handles_broken_pipe_without_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("large.fa");
+    let archive = dir.path().join("large.hlx");
+    let mut data = Vec::new();
+    for index in 0..6000 {
+        data.extend_from_slice(format!(">r{index}\nACGT\n").as_bytes());
+    }
+    fs::write(&input, data).expect("write input");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    let mut child = bin()
+        .args(["list", archive.to_str().expect("path")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn list");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read first line");
+    assert!(line.starts_with("0\tr0\t"));
+    drop(reader);
+    let output = child.wait_with_output().expect("wait for list");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
 }
 
 #[test]

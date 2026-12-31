@@ -48,6 +48,7 @@ target/release/helixpack decompress -o genome.fa.out genome.hlx
 | Deterministic archive bytes across thread counts | pass | `./scripts/check-determinism.sh` |
 | Corruption and truncation rejection | pass | `cargo test` |
 | Record extraction and block seeking | pass | `cargo test` |
+| C ABI smoke test | pass | `./scripts/check-c-abi.sh` |
 | Container, codec, and golden vector tests | pass | `cargo test` |
 
 ### E. coli K-12 MG1655 benchmark
@@ -86,11 +87,18 @@ Core(TM) i9-13900K, 33,386,418,176 bytes RAM, 4 threads. Values are the minimum 
 commands and machine-readable values are in [benches/baseline.json](benches/baseline.json); regenerate
 with `./scripts/bench.sh`.
 
+## C ABI
+
+[include/helixpack.h](include/helixpack.h) declares `helixpack_open`, `helixpack_list`,
+`helixpack_extract`, and `helixpack_close` for the static library. Run `./scripts/check-c-abi.sh` to
+build and smoke test the C interface against the golden archive.
+
 ## Dependencies
 
 - `blake3`: footer digest of the original stream.
 - `crc32c`: hardware-accelerated CRC32C for blocks and metadata.
 - `clap`: CLI argument parsing.
+- `serde_json` (dev): JSON output validation in CLI tests.
 - `tempfile` (dev): isolated test directories.
 
 ## Development
@@ -107,14 +115,19 @@ cargo deny check
 ./scripts/check-bench.sh
 ./scripts/bench.sh
 ./scripts/check-fuzz.sh
+./scripts/check-c-abi.sh
 ```
 
 ## Documentation
 
 - [src/README.md](src/README.md): source module map.
 - [tests/README.md](tests/README.md): test layout and golden vectors.
-- [scripts/README.md](scripts/README.md): corpus, determinism, benchmark, and data fetch scripts.
+- [scripts/README.md](scripts/README.md): corpus, determinism, benchmark, fuzz, and C ABI scripts.
 - [benches/README.md](benches/README.md): committed FASTA and FASTQ benchmark baseline and commands.
+- [include/README.md](include/README.md): C ABI functions and status codes.
+- [man/README.md](man/README.md): manual page source and installation path.
+- [completions/README.md](completions/README.md): Bash, Zsh, and Fish completion files.
+- [fuzz/README.md](fuzz/README.md): fuzz targets and local runner.
 
 ## License
 

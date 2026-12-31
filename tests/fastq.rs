@@ -299,17 +299,42 @@ fn fastq_rejects_malformed_payloads() {
     trailing.push(0);
     assert!(decode_block(CODEC_FASTQ_STREAM_V1, &trailing, raw_len, 0).is_err());
 
-    let mut fmt = vec![0x01, 0x03, b'@', b'r', b'\n', 0x04, 0x00, 0x01, 0x01];
-    let rle_zero = make_payload(0, 1, &[], &[], &[0x00, b'I'], &fmt);
-    assert!(decode_block(CODEC_FASTQ_STREAM_V1, &rle_zero, 4, 0).is_err());
-
-    fmt = vec![0x01, 0x03, b'@', b'r', b'\n', 0x04, 0x02, 0x01, 0x01];
+    let fmt = vec![
+        0x01, 0x03, b'@', b'r', b'\n', 0x02, 0x02, 0x01, 0x01, 0x03, 0x02, b'-', b'\n', 0x04, 0x02,
+        0x01, 0x01,
+    ];
+    let rle_zero = make_payload(0, 1, &[0x00], &[], &[0x00, b'I'], &fmt);
+    assert!(matches!(
+        decode_block(CODEC_FASTQ_STREAM_V1, &rle_zero, 11, 0),
+        Err(Error::CorruptBlock {
+            reason: "zero quality run",
+            ..
+        })
+    ));
     let rle_adjacent = make_payload(0, 1, &[0x00], &[], &[1, b'I', 1, b'I'], &fmt);
-    assert!(decode_block(CODEC_FASTQ_STREAM_V1, &rle_adjacent, 6, 0).is_err());
+    assert!(matches!(
+        decode_block(CODEC_FASTQ_STREAM_V1, &rle_adjacent, 11, 0),
+        Err(Error::CorruptBlock {
+            reason: "adjacent equal quality runs",
+            ..
+        })
+    ));
     let rle_short = make_payload(0, 1, &[0x00], &[], &[1, b'I'], &fmt);
-    assert!(decode_block(CODEC_FASTQ_STREAM_V1, &rle_short, 6, 0).is_err());
+    assert!(matches!(
+        decode_block(CODEC_FASTQ_STREAM_V1, &rle_short, 11, 0),
+        Err(Error::CorruptBlock {
+            reason: "quality stream length mismatch",
+            ..
+        })
+    ));
     let rle_long = make_payload(0, 1, &[0x00], &[], &[3, b'I'], &fmt);
-    assert!(decode_block(CODEC_FASTQ_STREAM_V1, &rle_long, 6, 0).is_err());
+    assert!(matches!(
+        decode_block(CODEC_FASTQ_STREAM_V1, &rle_long, 11, 0),
+        Err(Error::CorruptBlock {
+            reason: "quality run exceeds content",
+            ..
+        })
+    ));
 
     let fmt_header = vec![0x01, 0x03, b'@', b'r', b'\n'];
     let lone_header = make_payload(0, 0, &[], &[], &[], &fmt_header);

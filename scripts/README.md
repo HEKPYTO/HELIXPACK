@@ -26,3 +26,5 @@ unless `HELIXPACK_BIN` is set.
 - `check-fuzz.sh`: seeds local fuzz corpora from the golden vectors and runs the container parser,
   block decoder, record index, and CLI argument fuzz targets for `FUZZ_SECONDS` per target (default
   10).
+- `check-c-abi.sh`: builds the release static library, compiles the C smoke test against
+  `include/helixpack.h`, and runs open, list, extract, and close against the golden FASTA archive.

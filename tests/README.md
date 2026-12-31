@@ -4,8 +4,10 @@
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
   thread-count determinism, and multi-block FASTA splitting.
 - [cli.rs](cli.rs) exercises compress, decompress, test, list, info, and extract through the binary,
-  including atomic output behavior, every corrupt byte, block-boundary truncation, and usage versus
-  I/O exit codes.
+  including atomic output behavior, every corrupt byte, block-boundary truncation, broken-pipe
+  handling, and usage versus I/O exit codes.
+- [c_smoke.c](c_smoke.c) exercises the C ABI through `helixpack_open`, `helixpack_list`,
+  `helixpack_extract`, and `helixpack_close`.
 - [codec.rs](codec.rs) pins the exact FASTA stream codec payload for a uniform block, covers raw
   fallback, padding bits, RNA alphabet selection, malformed payload rejection, varint boundaries, and
   a roundtrip corpus with FASTA record extraction.

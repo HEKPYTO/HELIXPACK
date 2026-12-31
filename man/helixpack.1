@@ -1,0 +1,119 @@
+.TH HELIXPACK 1 "HelixPack 0.1.0" "User Commands"
+.SH NAME
+helixpack \- lossless, seekable archiver for FASTA and FASTQ files
+.SH SYNOPSIS
+.B helixpack
+.I command
+.RI [ options ]
+.I input
+.SH DESCRIPTION
+.B helixpack
+stores FASTA and FASTQ files in a checksummed archive with byte-exact roundtrip and random access
+to records. Every block carries CRC32C and the archive footer carries a BLAKE3 digest of the original
+stream.
+.SH COMMANDS
+.TP
+.B compress
+.RB [ \-t " N" ]
+.RB [ \-o " OUT" ]
+.I IN
+Create an archive from
+.IR IN .
+Use
+.B \-t
+to set worker threads and
+.B \-o
+to write to a file instead of standard output.
+.TP
+.B decompress
+.RB [ \-o " OUT" ]
+.I IN
+Verify the archive and write the original bytes to
+.IR OUT
+or standard output.
+.TP
+.B test
+.I IN
+Verify every block checksum, the footer digest, and the record index.
+.TP
+.B list
+.I IN
+Print record ordinal, name, source offset, and source length as tab-separated lines.
+.TP
+.B info
+.RB [ \-\-json ]
+.I IN
+Print format version, content kind, sizes, block count, record count, and digest.
+.TP
+.B extract
+.RB ( \-\-record " NAME" " | " \-\-ordinal " N" )
+.RB ( \-o " OUT" " | " \-\-stdout )
+.I IN
+Extract one record by name or zero-based ordinal. Reads only blocks overlapping the record, writes
+output atomically when using
+.BR \-o ,
+and writes nothing on error when using
+.BR \-\-stdout .
+.SH OPTIONS
+.TP
+.BR \-t ", " \-\-threads " N"
+Number of worker threads for compression (default 1).
+.TP
+.BR \-o ", " \-\-output " OUT"
+Write output to
+.IR OUT
+using a temporary file and atomic rename.
+.TP
+.B \-\-stdout
+Write the extracted record to standard output.
+.TP
+.B \-\-record " NAME"
+Select the record whose name equals
+.IR NAME .
+.TP
+.BR \-\-ordinal " N"
+Select the record with zero-based ordinal
+.IR N .
+.TP
+.B \-\-json
+Emit machine-readable JSON for
+.BR info .
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print version.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Archive corruption or I/O error.
+.TP
+.B 2
+Usage error.
+.SH EXAMPLES
+.PP
+Compress a FASTA file:
+.PP
+.RS
+.B helixpack compress -o genome.hlx genome.fa
+.RE
+.PP
+Extract record
+.B seq1
+to standard output:
+.PP
+.RS
+.B helixpack extract --record seq1 --stdout genome.hlx
+.RE
+.PP
+Print JSON archive information:
+.PP
+.RS
+.B helixpack info --json genome.hlx
+.RE
+.SH LICENSE
+Apache License 2.0.

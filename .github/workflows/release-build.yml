@@ -1,0 +1,79 @@
+name: release-build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-sbom --version 0.10.0 --locked
+      - run: cargo sbom --output-format spdx_json_2_3 > helixpack.spdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: helixpack.spdx.json
+
+  build:
+    needs: [deny, sbom]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: helixpack-linux-x86_64.tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: helixpack-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: sbom
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: ./scripts/check-c-abi.sh
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: |
+          mkdir -p dist/helixpack-${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/helixpack dist/helixpack-${{ matrix.target }}/
+          cp target/${{ matrix.target }}/release/libhelixpack.a dist/helixpack-${{ matrix.target }}/
+          cp README.md LICENSE include/helixpack.h sbom/helixpack.spdx.json dist/helixpack-${{ matrix.target }}/
+          cp man/helixpack.1 dist/helixpack-${{ matrix.target }}/
+          cp completions/helixpack.bash completions/_helixpack completions/helixpack.fish dist/helixpack-${{ matrix.target }}/
+          tar -C dist -czf ${{ matrix.archive }} helixpack-${{ matrix.target }}
+      - run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.archive }}.sha256

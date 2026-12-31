@@ -45,6 +45,8 @@ enum Command {
         input: PathBuf,
     },
     Info {
+        #[arg(long)]
+        json: bool,
         input: PathBuf,
     },
     Extract {
@@ -79,7 +81,7 @@ pub fn run() -> ExitCode {
         Command::Decompress { output, input } => decompress(output, input),
         Command::Test { input } => test_archive(input),
         Command::List { input } => list_records(input),
-        Command::Info { input } => info_archive(input),
+        Command::Info { json, input } => info_archive(input, json),
         Command::Extract {
             record,
             ordinal,
@@ -90,6 +92,7 @@ pub fn run() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("helixpack: {err}");
             ExitCode::from(err.exit_code())
@@ -217,7 +220,7 @@ fn extract_record(
     Ok(())
 }
 
-fn info_archive(input: PathBuf) -> Result<(), Error> {
+fn info_archive(input: PathBuf, json: bool) -> Result<(), Error> {
     let archive = Archive::open(&input)?;
     let kind = match archive.content_kind() {
         ContentKind::Generic => "generic",
@@ -226,13 +229,25 @@ fn info_archive(input: PathBuf) -> Result<(), Error> {
     };
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    writeln!(out, "format: helixpack v1.0")?;
-    writeln!(out, "content_kind: {kind}")?;
-    writeln!(out, "original_bytes: {}", archive.original_len())?;
-    writeln!(out, "archive_bytes: {}", archive.archive_len())?;
-    writeln!(out, "blocks: {}", archive.block_count())?;
-    writeln!(out, "records: {}", archive.record_count())?;
-    writeln!(out, "digest: {}", hex(&archive.digest()))?;
+    if json {
+        writeln!(
+            out,
+            "{{\"format\":\"helixpack v1.0\",\"content_kind\":\"{kind}\",\"original_bytes\":{},\"archive_bytes\":{},\"blocks\":{},\"records\":{},\"digest\":\"{}\"}}",
+            archive.original_len(),
+            archive.archive_len(),
+            archive.block_count(),
+            archive.record_count(),
+            hex(&archive.digest())
+        )?;
+    } else {
+        writeln!(out, "format: helixpack v1.0")?;
+        writeln!(out, "content_kind: {kind}")?;
+        writeln!(out, "original_bytes: {}", archive.original_len())?;
+        writeln!(out, "archive_bytes: {}", archive.archive_len())?;
+        writeln!(out, "blocks: {}", archive.block_count())?;
+        writeln!(out, "records: {}", archive.record_count())?;
+        writeln!(out, "digest: {}", hex(&archive.digest()))?;
+    }
     out.flush()?;
     Ok(())
 }

@@ -20,7 +20,14 @@
 !.github/workflows/
 !.github/workflows/**
 !.github/dependabot.yml
+!include/
+!/include/**
+!man/
+!/man/**
+!completions/
+!/completions/**
 !fuzz/
+!/fuzz/README.md
 !/fuzz/Cargo.toml
 !/fuzz/Cargo.lock
 !/fuzz/fuzz_targets/

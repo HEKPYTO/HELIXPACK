@@ -10,6 +10,7 @@ readme = "README.md"
 [lib]
 name = "helixpack"
 path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "helixpack"
@@ -21,6 +22,7 @@ clap = { version = "4.6", features = ["derive"] }
 crc32c = "0.6"
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
 
 [profile.release]

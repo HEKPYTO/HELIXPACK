@@ -23,3 +23,6 @@ unless `HELIXPACK_BIN` is set.
   is larger than GenZ or zstd size. It prints the timing ratio against the committed baseline on the
   matching CPU. Set `BENCH_STRICT_TIME=1` to fail when compress or decompress time regresses by more
   than 5 percent on that CPU.
+- `check-fuzz.sh`: seeds local fuzz corpora from the golden vectors and runs the container parser,
+  block decoder, record index, and CLI argument fuzz targets for `FUZZ_SECONDS` per target (default
+  10).

@@ -3,14 +3,17 @@
 - [golden.rs](golden.rs) pins the synthetic IUPAC FASTA golden vector, its record index, committed
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
   thread-count determinism, and multi-block FASTA splitting.
-- [cli.rs](cli.rs) exercises compress, decompress, test, and info through the binary, including atomic
-  output behavior on corrupt input and usage versus I/O exit codes.
+- [cli.rs](cli.rs) exercises compress, decompress, test, list, info, and extract through the binary,
+  including atomic output behavior, every corrupt byte, block-boundary truncation, and usage versus
+  I/O exit codes.
 - [codec.rs](codec.rs) pins the exact FASTA stream codec payload for a uniform block, covers raw
   fallback, padding bits, RNA alphabet selection, malformed payload rejection, varint boundaries, and
   a roundtrip corpus with FASTA record extraction.
 - [fastq.rs](fastq.rs) pins the exact FASTQ stream codec payload, covers quality raw and RLE modes,
   malformed payload rejection, wrapped sequences, CRLF, plus-line variants, empty records, malformed
   trailing bytes, multi-block records, and record access.
+- [extract.rs](extract.rs) compares every extracted FASTA and FASTQ record against the reference
+  input bytes and verifies block seeking on corrupted non-overlapping blocks.
 - [vectors](vectors) holds the committed golden inputs and archives.
 
 ## Golden vectors

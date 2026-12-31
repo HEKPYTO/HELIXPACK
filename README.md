@@ -16,7 +16,9 @@ a record index for random access by record name or ordinal.
   RNA alphabet selection, and raw fallback when encoding does not shrink a block.
 - FASTQ stream codec with record-aligned blocks, 2-bit sequence packing, exception stream, plus and
   minus separator lines, raw and byte-RLE quality streams, and raw fallback.
-- FASTA and FASTQ record indexes with name and byte range per record, exposed by `list`.
+- FASTA and FASTQ record indexes with name and byte range per record, exposed by `list` and
+  `extract` with block seeking.
+- Fuzz targets for container parsing, block decoding, record index parsing, and CLI arguments.
 - Deterministic archive bytes, independent of thread count.
 - Rust library and CLI with no runtime dependency on Python or JavaScript.
 - Byte-exact roundtrip on FASTA, FASTQ, and arbitrary input bytes.
@@ -34,6 +36,7 @@ target/release/helixpack compress -o genome.hlx genome.fa
 target/release/helixpack test genome.hlx
 target/release/helixpack info genome.hlx
 target/release/helixpack list genome.hlx
+target/release/helixpack extract --record seq1 --stdout genome.hlx
 target/release/helixpack decompress -o genome.fa.out genome.hlx
 ```
 
@@ -44,6 +47,7 @@ target/release/helixpack decompress -o genome.fa.out genome.hlx
 | Byte-exact roundtrip corpus (FASTA, FASTQ, arbitrary bytes) | pass | `./scripts/roundtrip-corpus.sh` |
 | Deterministic archive bytes across thread counts | pass | `./scripts/check-determinism.sh` |
 | Corruption and truncation rejection | pass | `cargo test` |
+| Record extraction and block seeking | pass | `cargo test` |
 | Container, codec, and golden vector tests | pass | `cargo test` |
 
 ### E. coli K-12 MG1655 benchmark
@@ -102,6 +106,7 @@ cargo deny check
 ./scripts/check-determinism.sh
 ./scripts/check-bench.sh
 ./scripts/bench.sh
+./scripts/check-fuzz.sh
 ```
 
 ## Documentation

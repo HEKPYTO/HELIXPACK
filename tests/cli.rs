@@ -2,6 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use helixpack::format::{FOOTER_LEN, decode_footer};
+
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_helixpack"))
 }
@@ -191,6 +193,203 @@ fn cli_fastq_roundtrip_info_and_list() {
         fs::read(&restored).expect("read restored"),
         fs::read(&input).expect("read input")
     );
+}
+
+#[test]
+fn cli_extract_reads_records_by_name_and_ordinal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fasta_archive = vector_path("iupac.fa.hlx");
+    let fasta_out = dir.path().join("record.fa");
+    let output = run(&[
+        "extract",
+        "--record",
+        "seq3",
+        "-o",
+        fasta_out.to_str().expect("path"),
+        fasta_archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read(&fasta_out).expect("read record"),
+        b">seq3 mixed endings\r\nACGTRYACGTACGTACGTACGT\r\nacgtryswkmbdhvn\n"
+    );
+
+    let output = run(&[
+        "extract",
+        "--ordinal",
+        "1",
+        "--stdout",
+        fasta_archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b">empty record\n");
+
+    let fastq_input = fs::read(vector_path("mini.fq")).expect("read fastq");
+    let fastq_archive = vector_path("mini.fq.hlx");
+    let output = run(&[
+        "extract",
+        "--record",
+        "r4",
+        "--stdout",
+        fastq_archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"@r4 empty\n\n+\n\n");
+    let output = run(&[
+        "extract",
+        "--ordinal",
+        "1",
+        "--stdout",
+        fastq_archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, &fastq_input[78..136]);
+
+    let missing_out = dir.path().join("missing.out");
+    let output = run(&[
+        "extract",
+        "--record",
+        "missing",
+        "-o",
+        missing_out.to_str().expect("path"),
+        fasta_archive.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!missing_out.exists());
+
+    fs::write(&missing_out, b"keep").expect("write keep");
+    let output = run(&[
+        "extract",
+        "--record",
+        "missing",
+        "-o",
+        missing_out.to_str().expect("path"),
+        fasta_archive.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&missing_out).expect("read keep"), b"keep");
+}
+
+#[test]
+fn cli_extract_rejects_invalid_arguments_and_corrupt_archives() {
+    let fasta_archive = vector_path("iupac.fa.hlx");
+    let archive = fasta_archive.to_str().expect("path");
+    assert_eq!(run(&["extract", archive]).status.code(), Some(2));
+    assert_eq!(
+        run(&["extract", "--record", "seq1", archive]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[
+            "extract",
+            "--record",
+            "seq1",
+            "--ordinal",
+            "0",
+            "--stdout",
+            archive
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[
+            "extract", "--record", "seq1", "-o", "out", "--stdout", archive
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+
+    let corrupt = vector_path("iupac-flip-30.hlx");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("record.out");
+    let output = run(&[
+        "extract",
+        "--record",
+        "seq1",
+        "--stdout",
+        corrupt.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let output = run(&[
+        "extract",
+        "--record",
+        "seq1",
+        "-o",
+        out_path.to_str().expect("path"),
+        corrupt.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!out_path.exists());
+}
+
+#[test]
+fn cli_corruption_sweep_fails_without_partial_output() {
+    let golden = fs::read(vector_path("iupac.fa.hlx")).expect("read golden");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive = dir.path().join("case.hlx");
+    let decompressed_out = dir.path().join("decompressed.out");
+    let extracted_out = dir.path().join("extracted.out");
+    let archive_str = archive.to_str().expect("path");
+    let decompressed_str = decompressed_out.to_str().expect("path");
+    let extracted_str = extracted_out.to_str().expect("path");
+
+    for offset in 0..golden.len() {
+        let mut corrupted = golden.clone();
+        corrupted[offset] ^= 0x01;
+        fs::write(&archive, &corrupted).expect("write corrupt archive");
+        let output = run(&["test", archive_str]);
+        assert_eq!(output.status.code(), Some(1), "test flip {offset}");
+        let output = run(&["decompress", "-o", decompressed_str, archive_str]);
+        assert_eq!(output.status.code(), Some(1), "decompress flip {offset}");
+        assert!(!decompressed_out.exists(), "partial decompress {offset}");
+        let output = run(&[
+            "extract",
+            "--record",
+            "seq1",
+            "-o",
+            extracted_str,
+            archive_str,
+        ]);
+        assert_eq!(output.status.code(), Some(1), "extract flip {offset}");
+        assert!(!extracted_out.exists(), "partial extract {offset}");
+    }
+
+    let footer_offset = golden.len() - FOOTER_LEN;
+    let footer = decode_footer(&golden[footer_offset..]).expect("footer");
+    let boundaries = [
+        0,
+        24,
+        footer.block_table_offset as usize,
+        footer.record_index_offset as usize,
+        footer_offset,
+        golden.len() - 1,
+    ];
+    for length in boundaries {
+        fs::write(&archive, &golden[..length]).expect("write truncated archive");
+        let output = run(&["test", archive_str]);
+        assert_eq!(output.status.code(), Some(1), "test truncation {length}");
+        let output = run(&["decompress", "-o", decompressed_str, archive_str]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "decompress truncation {length}"
+        );
+        assert!(!decompressed_out.exists());
+        let output = run(&[
+            "extract",
+            "--record",
+            "seq1",
+            "-o",
+            extracted_str,
+            archive_str,
+        ]);
+        assert_eq!(output.status.code(), Some(1), "extract truncation {length}");
+        assert!(!extracted_out.exists());
+    }
 }
 
 #[test]

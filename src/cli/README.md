@@ -9,6 +9,8 @@
 | `test IN` | verify block checksums, digest, and record index |
 | `list IN` | print record ordinal, name, source offset, and source length as tab-separated lines |
 | `info IN` | print format version, content kind, sizes, block and record counts, digest |
+| `extract --record NAME --stdout IN` | write the named record bytes to stdout |
+| `extract --ordinal N -o OUT IN` | write the numbered record bytes to a file atomically |
 
 File outputs use a temporary file in the destination directory and an atomic rename. Exit codes are 0
 for success, 1 for corruption or I/O errors, and 2 for usage errors.

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Parser, Subcommand};
 
-use crate::archive::{Archive, Options};
+use crate::archive::{Archive, Options, Selector};
 use crate::error::Error;
 use crate::format::ContentKind;
 
@@ -47,6 +47,25 @@ enum Command {
     Info {
         input: PathBuf,
     },
+    Extract {
+        #[arg(long, conflicts_with = "ordinal", required_unless_present = "ordinal")]
+        record: Option<String>,
+        #[arg(long, conflicts_with = "record", required_unless_present = "record")]
+        ordinal: Option<u64>,
+        #[arg(long, conflicts_with = "output")]
+        stdout: bool,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        input: PathBuf,
+    },
+}
+
+pub fn parse_args<I, T>(args: I) -> Result<(), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    Cli::try_parse_from(args).map(|_| ())
 }
 
 pub fn run() -> ExitCode {
@@ -61,6 +80,13 @@ pub fn run() -> ExitCode {
         Command::Test { input } => test_archive(input),
         Command::List { input } => list_records(input),
         Command::Info { input } => info_archive(input),
+        Command::Extract {
+            record,
+            ordinal,
+            stdout,
+            output,
+            input,
+        } => extract_record(record, ordinal, stdout, output, input),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -145,6 +171,49 @@ fn list_records(input: PathBuf) -> Result<(), Error> {
         writeln!(out, "\t{}\t{}", record.source_offset, record.source_len)?;
     }
     out.flush()?;
+    Ok(())
+}
+
+fn extract_record(
+    record: Option<String>,
+    ordinal: Option<u64>,
+    stdout: bool,
+    output: Option<PathBuf>,
+    input: PathBuf,
+) -> Result<(), Error> {
+    let destination = match (stdout, output) {
+        (true, None) => None,
+        (false, Some(path)) => Some(path),
+        _ => {
+            return Err(Error::Usage(
+                "extract requires exactly one of -o OUT or --stdout".into(),
+            ));
+        }
+    };
+    let mut archive = Archive::open(&input)?;
+    let bytes = match (record, ordinal) {
+        (Some(name), None) => archive.read_record(Selector::Name(name.as_bytes()))?,
+        (None, Some(ordinal)) => archive.read_record(Selector::Ordinal(ordinal))?,
+        _ => {
+            return Err(Error::Usage(
+                "extract requires exactly one of --record or --ordinal".into(),
+            ));
+        }
+    };
+    match destination {
+        Some(path) => {
+            write_atomic(&path, |file| {
+                file.write_all(&bytes)?;
+                Ok(())
+            })?;
+        }
+        None => {
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            writer.write_all(&bytes)?;
+            writer.flush()?;
+        }
+    }
     Ok(())
 }
 

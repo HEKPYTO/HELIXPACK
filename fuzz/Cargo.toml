@@ -1,0 +1,44 @@
+[package]
+name = "helixpack-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.helixpack]
+path = ".."
+
+[[bin]]
+name = "container_parser"
+path = "fuzz_targets/container_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_decoder"
+path = "fuzz_targets/block_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_index"
+path = "fuzz_targets/record_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_args"
+path = "fuzz_targets/cli_args.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

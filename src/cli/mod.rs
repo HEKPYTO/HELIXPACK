@@ -41,6 +41,9 @@ enum Command {
     Test {
         input: PathBuf,
     },
+    List {
+        input: PathBuf,
+    },
     Info {
         input: PathBuf,
     },
@@ -56,6 +59,7 @@ pub fn run() -> ExitCode {
         } => compress(threads, output, input),
         Command::Decompress { output, input } => decompress(output, input),
         Command::Test { input } => test_archive(input),
+        Command::List { input } => list_records(input),
         Command::Info { input } => info_archive(input),
     };
     match result {
@@ -120,10 +124,27 @@ fn decompress(output: Option<PathBuf>, input: PathBuf) -> Result<(), Error> {
 fn test_archive(input: PathBuf) -> Result<(), Error> {
     let mut archive = Archive::open(&input)?;
     let report = archive.verify()?;
-    println!(
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    writeln!(
+        out,
         "OK: {} blocks, {} records, {} bytes",
         report.block_count, report.record_count, report.original_len
-    );
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+fn list_records(input: PathBuf) -> Result<(), Error> {
+    let archive = Archive::open(&input)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for (ordinal, record) in archive.records().enumerate() {
+        write!(out, "{}\t", ordinal)?;
+        out.write_all(&record.name)?;
+        writeln!(out, "\t{}\t{}", record.source_offset, record.source_len)?;
+    }
+    out.flush()?;
     Ok(())
 }
 
@@ -132,14 +153,18 @@ fn info_archive(input: PathBuf) -> Result<(), Error> {
     let kind = match archive.content_kind() {
         ContentKind::Generic => "generic",
         ContentKind::Fasta => "fasta",
+        ContentKind::Fastq => "fastq",
     };
-    println!("format: helixpack v1.0");
-    println!("content_kind: {kind}");
-    println!("original_bytes: {}", archive.original_len());
-    println!("archive_bytes: {}", archive.archive_len());
-    println!("blocks: {}", archive.block_count());
-    println!("records: {}", archive.record_count());
-    println!("digest: {}", hex(&archive.digest()));
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    writeln!(out, "format: helixpack v1.0")?;
+    writeln!(out, "content_kind: {kind}")?;
+    writeln!(out, "original_bytes: {}", archive.original_len())?;
+    writeln!(out, "archive_bytes: {}", archive.archive_len())?;
+    writeln!(out, "blocks: {}", archive.block_count())?;
+    writeln!(out, "records: {}", archive.record_count())?;
+    writeln!(out, "digest: {}", hex(&archive.digest()))?;
+    out.flush()?;
     Ok(())
 }
 

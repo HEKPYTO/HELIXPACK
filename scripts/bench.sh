@@ -3,35 +3,37 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 data_dir="${HELIXPACK_TEST_DATA_DIR:-$repo_root/target/test-data}"
-input="$data_dir/NC_000913.3.fa"
-expected_sha="6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7"
 threads="${BENCH_THREADS:-4}"
 runs="${BENCH_RUNS:-5}"
-out_dir="$(mktemp -d)"
+work_dir="$(mktemp -d)"
 baseline="$repo_root/benches/baseline.json"
 baseline_tmp="$baseline.tmp.$$"
-trap 'rm -rf "$out_dir"; rm -f "$baseline_tmp"' EXIT
+trap 'rm -rf "$work_dir"; rm -f "$baseline_tmp"' EXIT
 
-if [ ! -f "$input" ]; then
+for tool in gzip zstd; do
+  if ! command -v "$tool" > /dev/null; then
+    echo "bench: missing $tool" >&2
+    exit 1
+  fi
+done
+
+if [ ! -f "$data_dir/NC_000913.3.fa" ]; then
   "$repo_root/scripts/fetch-ecoli.sh" > /dev/null
 fi
-input_sha="$(sha256sum "$input" | cut -d' ' -f1)"
-if [ "$input_sha" != "$expected_sha" ]; then
-  echo "bench: input checksum mismatch: $input_sha" >&2
-  exit 1
+if [ ! -f "$data_dir/DRR185769_1.fastq" ]; then
+  "$repo_root/scripts/fetch-fastq.sh" > /dev/null
 fi
-input_bytes="$(wc -c < "$input")"
 
 cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" > /dev/null
 helix_bin="${HELIXPACK_BIN:-$repo_root/target/release/helixpack}"
 
 genz_work="${GENZ_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/helixpack-genz-reference}"
 if [ ! -x "$genz_work/genz" ]; then
-  if [ ! -d "$genz_work/.git" ]; then
-    git clone -q https://github.com/ALSER-Lab/GenZ "$genz_work"
-  fi
-  git -C "$genz_work" checkout -q 6247e39
-  make -C "$genz_work" -s
+  github_dir="$(dirname "$genz_work")/genz-github"
+  git clone --depth 1 https://github.com/koesterlab/genz.git "$github_dir"
+  make -C "$github_dir" -s
+  mkdir -p "$genz_work"
+  cp "$github_dir/genz" "$genz_work/genz"
 fi
 genz_bin="$genz_work/genz"
 
@@ -50,53 +52,145 @@ best_ms() {
   echo "$best"
 }
 
+cur_input=""
+cur_dir=""
+
 do_helix_compress() {
-  "$helix_bin" compress -t "$threads" -o "$out_dir/helixpack.hlx" "$input"
+  "$helix_bin" compress -t "$threads" -o "$cur_dir/helixpack.hlx" "$cur_input"
 }
 do_helix_decompress() {
-  "$helix_bin" decompress -o "$out_dir/helixpack.out" "$out_dir/helixpack.hlx"
+  "$helix_bin" decompress -o "$cur_dir/helixpack.out" "$cur_dir/helixpack.hlx"
 }
 do_gzip_compress() {
-  gzip -9 -c "$input" > "$out_dir/gzip.gz"
+  gzip -9 -c "$cur_input" > "$cur_dir/gzip.gz"
 }
 do_gzip_decompress() {
-  gzip -dc "$out_dir/gzip.gz" > "$out_dir/gzip.out"
+  gzip -dc "$cur_dir/gzip.gz" > "$cur_dir/gzip.out"
 }
 do_zstd_compress() {
-  zstd -19 -q -c "$input" > "$out_dir/zstd.zst"
+  zstd -19 -q -c "$cur_input" > "$cur_dir/zstd.zst"
 }
 do_zstd_decompress() {
-  zstd -dq -c "$out_dir/zstd.zst" > "$out_dir/zstd.out"
+  zstd -dq -c "$cur_dir/zstd.zst" > "$cur_dir/zstd.out"
 }
 do_genz_compress() {
-  "$genz_bin" compress --checksum -f -t "$threads" -o "$out_dir/genz.genz" "$input"
+  "$genz_bin" compress --checksum -f -t "$threads" -o "$cur_dir/genz.genz" "$cur_input"
 }
 do_genz_decompress() {
-  "$genz_bin" decompress -f -o "$out_dir/genz.out" "$out_dir/genz.genz"
+  "$genz_bin" decompress -f -o "$cur_dir/genz.out" "$cur_dir/genz.genz"
 }
-
-helix_compress_ms="$(best_ms do_helix_compress)"
-helix_decompress_ms="$(best_ms do_helix_decompress)"
-gzip_compress_ms="$(best_ms do_gzip_compress)"
-gzip_decompress_ms="$(best_ms do_gzip_decompress)"
-zstd_compress_ms="$(best_ms do_zstd_compress)"
-zstd_decompress_ms="$(best_ms do_zstd_decompress)"
-genz_compress_ms="$(best_ms do_genz_compress)"
-genz_decompress_ms="$(best_ms do_genz_decompress)"
-
-helix_bytes="$(wc -c < "$out_dir/helixpack.hlx")"
-gzip_bytes="$(wc -c < "$out_dir/gzip.gz")"
-zstd_bytes="$(wc -c < "$out_dir/zstd.zst")"
-genz_bytes="$(wc -c < "$out_dir/genz.genz")"
-
-cmp "$input" "$out_dir/helixpack.out"
-cmp "$input" "$out_dir/gzip.out"
-cmp "$input" "$out_dir/zstd.out"
-cmp "$input" "$out_dir/genz.out"
 
 ratio() {
-  awk -v input="$input_bytes" -v size="$1" 'BEGIN { printf "%.4f", input / size }'
+  awk -v input="$1" -v size="$2" 'BEGIN { printf "%.4f", input / size }'
 }
+
+varint_bytes() {
+  local n="$1"
+  local bytes=1
+  while [ "$n" -ge 128 ]; do
+    bytes=$(( bytes + 1 ))
+    n=$(( n / 128 ))
+  done
+  echo "$bytes"
+}
+
+declare -A in_bytes in_sha in_file in_accession
+declare -A h_bytes h_ratio h_cms h_dms
+declare -A g_bytes g_ratio g_cms g_dms
+declare -A z_bytes z_ratio z_cms z_dms
+declare -A q_bytes q_ratio q_cms q_dms
+raw_quality_bytes=""
+rle_quality_bytes=""
+
+run_dataset() {
+  local key="$1"
+  local file="$2"
+  local accession="$3"
+  local expected_sha="$4"
+  local input="$data_dir/$file"
+  local dir="$work_dir/$key"
+
+  local input_sha
+  input_sha="$(sha256sum "$input" | cut -d' ' -f1)"
+  if [ "$input_sha" != "$expected_sha" ]; then
+    echo "bench: $key checksum mismatch: $input_sha" >&2
+    exit 1
+  fi
+  local input_bytes
+  input_bytes="$(wc -c < "$input")"
+  mkdir -p "$dir"
+  cur_input="$input"
+  cur_dir="$dir"
+
+  local hc hd gc gd zc zd qc qd
+  hc="$(best_ms do_helix_compress)"
+  hd="$(best_ms do_helix_decompress)"
+  gc="$(best_ms do_gzip_compress)"
+  gd="$(best_ms do_gzip_decompress)"
+  zc="$(best_ms do_zstd_compress)"
+  zd="$(best_ms do_zstd_decompress)"
+  qc="$(best_ms do_genz_compress)"
+  qd="$(best_ms do_genz_decompress)"
+
+  local hb gb zb qb
+  hb="$(wc -c < "$dir/helixpack.hlx")"
+  gb="$(wc -c < "$dir/gzip.gz")"
+  zb="$(wc -c < "$dir/zstd.zst")"
+  qb="$(wc -c < "$dir/genz.genz")"
+
+  cmp "$input" "$dir/helixpack.out"
+  cmp "$input" "$dir/gzip.out"
+  cmp "$input" "$dir/zstd.out"
+  cmp "$input" "$dir/genz.out"
+
+  in_bytes["$key"]="$input_bytes"
+  in_sha["$key"]="$input_sha"
+  in_file["$key"]="$file"
+  in_accession["$key"]="$accession"
+  h_bytes["$key"]="$hb"
+  h_ratio["$key"]="$(ratio "$input_bytes" "$hb")"
+  h_cms["$key"]="$hc"
+  h_dms["$key"]="$hd"
+  g_bytes["$key"]="$gb"
+  g_ratio["$key"]="$(ratio "$input_bytes" "$gb")"
+  g_cms["$key"]="$gc"
+  g_dms["$key"]="$gd"
+  z_bytes["$key"]="$zb"
+  z_ratio["$key"]="$(ratio "$input_bytes" "$zb")"
+  z_cms["$key"]="$zc"
+  z_dms["$key"]="$zd"
+  q_bytes["$key"]="$qb"
+  q_ratio["$key"]="$(ratio "$input_bytes" "$qb")"
+  q_cms["$key"]="$qc"
+  q_dms["$key"]="$qd"
+
+  if [ "$key" = "fastq" ]; then
+    local candidates
+    candidates="$(awk 'function vb(n, b) { b = 1; while (n >= 128) { b++; n = int(n / 128) } return b }
+      NR % 4 == 0 {
+        s = $0; sub(/\r$/, "", s); total += length(s);
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1);
+          if (c == prev) { run++ } else { if (run > 0) rle += vb(run) + 1; prev = c; run = 1 }
+        }
+      }
+      END { if (run > 0) rle += vb(run) + 1; printf "%d %d", total, rle }' "$input")"
+    raw_quality_bytes="${candidates%% *}"
+    rle_quality_bytes="${candidates##* }"
+  fi
+
+  echo "## $key"
+  printf '| Tool | Archive bytes | Ratio | Compress ms | Decompress ms |\n'
+  printf '|---|---|---|---|---|\n'
+  printf '| helixpack | %s | %s | %s | %s |\n' "$hb" "$(ratio "$input_bytes" "$hb")" "$hc" "$hd"
+  printf '| gzip -9 | %s | %s | %s | %s |\n' "$gb" "$(ratio "$input_bytes" "$gb")" "$gc" "$gd"
+  printf '| zstd -19 | %s | %s | %s | %s |\n' "$zb" "$(ratio "$input_bytes" "$zb")" "$zc" "$zd"
+  printf '| GenZ checksum | %s | %s | %s | %s |\n' "$qb" "$(ratio "$input_bytes" "$qb")" "$qc" "$qd"
+  echo
+}
+
+run_dataset ecoli "NC_000913.3.fa" "NC_000913.3" "6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7"
+run_dataset fastq "DRR185769_1.fastq" "DRR185769" "b21954d67bfbbb62219472adef534e28db76a79f47625909f3c05bfa8df09b68"
 
 cpu="$(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo | sed 's/"/\\"/g')"
 ram_bytes="$(( $(awk '/MemTotal/ { print $2 }' /proc/meminfo) * 1024 ))"
@@ -108,57 +202,103 @@ cat > "$baseline_tmp" <<EOF
   "ram_bytes": $ram_bytes,
   "threads": $threads,
   "runs": $runs,
-  "input": {
-    "accession": "NC_000913.3",
-    "file": "NC_000913.3.fa",
-    "bytes": $input_bytes,
-    "sha256": "$input_sha"
+  "inputs": {
+    "ecoli": {
+      "accession": "${in_accession[ecoli]}",
+      "file": "${in_file[ecoli]}",
+      "bytes": ${in_bytes[ecoli]},
+      "sha256": "${in_sha[ecoli]}"
+    },
+    "fastq": {
+      "accession": "${in_accession[fastq]}",
+      "file": "${in_file[fastq]}",
+      "bytes": ${in_bytes[fastq]},
+      "sha256": "${in_sha[fastq]}"
+    }
   },
   "commands": {
-    "helixpack_compress": "target/release/helixpack compress -t $threads -o helixpack.hlx NC_000913.3.fa",
-    "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
-    "gzip_compress": "gzip -9 -c NC_000913.3.fa",
-    "gzip_decompress": "gzip -dc gzip.gz",
-    "zstd_compress": "zstd -19 -q -c NC_000913.3.fa",
-    "zstd_decompress": "zstd -dq -c zstd.zst",
-    "genz_compress": "genz compress --checksum -f -t $threads -o genz.genz NC_000913.3.fa",
-    "genz_decompress": "genz decompress -f -o genz.out genz.genz"
+    "ecoli": {
+      "helixpack_compress": "target/release/helixpack compress -t $threads -o helixpack.hlx ${in_file[ecoli]}",
+      "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
+      "gzip_compress": "gzip -9 -c ${in_file[ecoli]}",
+      "gzip_decompress": "gzip -dc gzip.gz",
+      "zstd_compress": "zstd -19 -q -c ${in_file[ecoli]}",
+      "zstd_decompress": "zstd -dq -c zstd.zst",
+      "genz_compress": "genz compress --checksum -f -t $threads -o genz.genz ${in_file[ecoli]}",
+      "genz_decompress": "genz decompress -f -o genz.out genz.genz"
+    },
+    "fastq": {
+      "helixpack_compress": "target/release/helixpack compress -t $threads -o helixpack.hlx ${in_file[fastq]}",
+      "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
+      "gzip_compress": "gzip -9 -c ${in_file[fastq]}",
+      "gzip_decompress": "gzip -dc gzip.gz",
+      "zstd_compress": "zstd -19 -q -c ${in_file[fastq]}",
+      "zstd_decompress": "zstd -dq -c zstd.zst",
+      "genz_compress": "genz compress --checksum -f -t $threads -o genz.genz ${in_file[fastq]}",
+      "genz_decompress": "genz decompress -f -o genz.out genz.genz"
+    }
   },
   "results": {
-    "helixpack": {
-      "archive_bytes": $helix_bytes,
-      "ratio": $(ratio "$helix_bytes"),
-      "compress_ms": $helix_compress_ms,
-      "decompress_ms": $helix_decompress_ms
+    "ecoli": {
+      "helixpack": {
+        "archive_bytes": ${h_bytes[ecoli]},
+        "ratio": ${h_ratio[ecoli]},
+        "compress_ms": ${h_cms[ecoli]},
+        "decompress_ms": ${h_dms[ecoli]}
+      },
+      "gzip": {
+        "archive_bytes": ${g_bytes[ecoli]},
+        "ratio": ${g_ratio[ecoli]},
+        "compress_ms": ${g_cms[ecoli]},
+        "decompress_ms": ${g_dms[ecoli]}
+      },
+      "zstd": {
+        "archive_bytes": ${z_bytes[ecoli]},
+        "ratio": ${z_ratio[ecoli]},
+        "compress_ms": ${z_cms[ecoli]},
+        "decompress_ms": ${z_dms[ecoli]}
+      },
+      "genz": {
+        "archive_bytes": ${q_bytes[ecoli]},
+        "ratio": ${q_ratio[ecoli]},
+        "compress_ms": ${q_cms[ecoli]},
+        "decompress_ms": ${q_dms[ecoli]}
+      }
     },
-    "gzip": {
-      "archive_bytes": $gzip_bytes,
-      "ratio": $(ratio "$gzip_bytes"),
-      "compress_ms": $gzip_compress_ms,
-      "decompress_ms": $gzip_decompress_ms
-    },
-    "zstd": {
-      "archive_bytes": $zstd_bytes,
-      "ratio": $(ratio "$zstd_bytes"),
-      "compress_ms": $zstd_compress_ms,
-      "decompress_ms": $zstd_decompress_ms
-    },
-    "genz": {
-      "archive_bytes": $genz_bytes,
-      "ratio": $(ratio "$genz_bytes"),
-      "compress_ms": $genz_compress_ms,
-      "decompress_ms": $genz_decompress_ms
+    "fastq": {
+      "helixpack": {
+        "archive_bytes": ${h_bytes[fastq]},
+        "ratio": ${h_ratio[fastq]},
+        "compress_ms": ${h_cms[fastq]},
+        "decompress_ms": ${h_dms[fastq]}
+      },
+      "gzip": {
+        "archive_bytes": ${g_bytes[fastq]},
+        "ratio": ${g_ratio[fastq]},
+        "compress_ms": ${g_cms[fastq]},
+        "decompress_ms": ${g_dms[fastq]}
+      },
+      "zstd": {
+        "archive_bytes": ${z_bytes[fastq]},
+        "ratio": ${z_ratio[fastq]},
+        "compress_ms": ${z_cms[fastq]},
+        "decompress_ms": ${z_dms[fastq]}
+      },
+      "genz": {
+        "archive_bytes": ${q_bytes[fastq]},
+        "ratio": ${q_ratio[fastq]},
+        "compress_ms": ${q_cms[fastq]},
+        "decompress_ms": ${q_dms[fastq]}
+      },
+      "quality_candidates": {
+        "raw_quality_bytes": $raw_quality_bytes,
+        "rle_quality_bytes": $rle_quality_bytes
+      }
     }
   }
 }
 EOF
 mv "$baseline_tmp" "$baseline"
-trap 'rm -rf "$out_dir"' EXIT
+trap 'rm -rf "$work_dir"' EXIT
 
 echo "baseline: $baseline"
-printf '| Tool | Archive bytes | Ratio | Compress ms | Decompress ms |\n'
-printf '|---|---|---|---|---|\n'
-printf '| helixpack | %s | %s | %s | %s |\n' "$helix_bytes" "$(ratio "$helix_bytes")" "$helix_compress_ms" "$helix_decompress_ms"
-printf '| gzip -9 | %s | %s | %s | %s |\n' "$gzip_bytes" "$(ratio "$gzip_bytes")" "$gzip_compress_ms" "$gzip_decompress_ms"
-printf '| zstd -19 | %s | %s | %s | %s |\n' "$zstd_bytes" "$(ratio "$zstd_bytes")" "$zstd_compress_ms" "$zstd_decompress_ms"
-printf '| GenZ checksum | %s | %s | %s | %s |\n' "$genz_bytes" "$(ratio "$genz_bytes")" "$genz_compress_ms" "$genz_decompress_ms"

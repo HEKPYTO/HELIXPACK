@@ -15,6 +15,7 @@ pub const MIN_ARCHIVE_LEN: usize = HEADER_LEN + FOOTER_LEN;
 pub enum ContentKind {
     Generic,
     Fasta,
+    Fastq,
 }
 
 impl ContentKind {
@@ -22,6 +23,7 @@ impl ContentKind {
         match self {
             ContentKind::Generic => 0,
             ContentKind::Fasta => 1,
+            ContentKind::Fastq => 2,
         }
     }
 
@@ -29,6 +31,7 @@ impl ContentKind {
         match value {
             0 => Ok(ContentKind::Generic),
             1 => Ok(ContentKind::Fasta),
+            2 => Ok(ContentKind::Fastq),
             other => Err(Error::UnsupportedContentKind(other)),
         }
     }

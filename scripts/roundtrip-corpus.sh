@@ -22,6 +22,9 @@ corpus=("$tmp/iupac.fa" "$tmp/synthetic.fq" "$tmp/bytes.bin")
 if [ -f "$data_dir/NC_000913.3.fa" ]; then
   corpus+=("$data_dir/NC_000913.3.fa")
 fi
+if [ -f "$data_dir/DRR185769_1.fastq" ]; then
+  corpus+=("$data_dir/DRR185769_1.fastq")
+fi
 
 for input in "${corpus[@]}"; do
   name="$(basename "$input")"
@@ -29,6 +32,7 @@ for input in "${corpus[@]}"; do
   out="$tmp/$name.out"
   "$bin" compress -o "$archive" "$input"
   "$bin" test "$archive" > /dev/null
+  "$bin" list "$archive" > /dev/null
   "$bin" decompress -o "$out" "$archive"
   cmp "$input" "$out"
   "$bin" compress -t 1 -o "$tmp/$name.t1.hlx" "$input"

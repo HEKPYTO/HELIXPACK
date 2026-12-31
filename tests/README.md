@@ -8,6 +8,9 @@
 - [codec.rs](codec.rs) pins the exact FASTA stream codec payload for a uniform block, covers raw
   fallback, padding bits, RNA alphabet selection, malformed payload rejection, varint boundaries, and
   a roundtrip corpus with FASTA record extraction.
+- [fastq.rs](fastq.rs) pins the exact FASTQ stream codec payload, covers quality raw and RLE modes,
+  malformed payload rejection, wrapped sequences, CRLF, plus-line variants, empty records, malformed
+  trailing bytes, multi-block records, and record access.
 - [vectors](vectors) holds the committed golden inputs and archives.
 
 ## Golden vectors
@@ -19,7 +22,13 @@
 | `vectors/iupac-flip-20.hlx` | 541 | `ff483c0a4d51bbdff53ab95011597d142f1d6572b255664dab768cebc777f57f` |
 | `vectors/iupac-flip-30.hlx` | 541 | `e381fa519f6de4681879159b43bd03b62abe6bed9fc4fa1f295b4e6bd8acdd6b` |
 | `vectors/iupac-truncated.hlx` | 100 | `d375511916d9f706ce15307874cfc1a5d28268300d909fac2a8d6cf8fcb26afe` |
+| `vectors/mini.fq` | 173 | `1826385d7b54e0a931426b0e7456ca414ad2db6f4f3376cf3dee16304d076560` |
+| `vectors/mini.fq.hlx` | 401 | `4c4d3c38a996c58f07db2ad75c5d23d391a421d171653021ce2f5395509c2a56` |
 
-The synthetic input covers every IUPAC ambiguity code, lowercase bases, gaps, LF and CRLF line
+The FASTQ tests cover every printable quality character from `!` through `~`, IUPAC bases, lowercase
+bases, wrapped sequences and qualities, LF and CRLF endings, empty sequences, plus and minus
+separators, repeated plus headers, trailing bytes after malformed records, and a missing final
+terminator. The synthetic FASTA input
+covers every IUPAC ambiguity code, lowercase bases, gaps, LF and CRLF line
 endings, an empty sequence line, an empty record, irregular wrapping, a long header, and a final line
 without a terminator.

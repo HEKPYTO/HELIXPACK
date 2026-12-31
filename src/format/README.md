@@ -9,5 +9,6 @@
 - Minimal unsigned LEB128 varints with overflow and non-minimal encoding rejection.
 - Metadata CRC32C coverage over the header, block table, record index, and footer tail.
 
-`ContentKind` distinguishes generic byte streams from FASTA streams. FASTQ and FASTQ stream codec ids
-are reserved in v1 and rejected by readers that do not implement them.
+`ContentKind` distinguishes generic byte streams from FASTA and FASTQ streams. Format version 1 uses
+codec 0 for raw blocks, codec 1 for FASTA stream blocks, and codec 2 for FASTQ stream blocks; unknown
+codec ids are rejected as unsupported.

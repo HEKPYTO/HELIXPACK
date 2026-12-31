@@ -90,7 +90,6 @@ impl Archive {
         }
 
         let header = parse_header(&header_bytes)?;
-        let is_fasta = header.content_kind == ContentKind::Fasta;
         let mut entries = Vec::with_capacity(table_len_usize / BLOCK_ENTRY_LEN);
         let mut data_offsets = Vec::with_capacity(table_len_usize / BLOCK_ENTRY_LEN);
         let mut expected_source = 0u64;
@@ -112,7 +111,7 @@ impl Archive {
                     "block source offsets are not contiguous",
                 ));
             }
-            codec::validate_codec_id(entry.codec_id, is_fasta)?;
+            codec::validate_codec_id(entry.codec_id, header.content_kind)?;
             data_offsets.push(expected_data);
             expected_data = expected_data
                 .checked_add(entry.stored_len)
@@ -136,7 +135,7 @@ impl Archive {
             return Err(Error::InvalidLayout("empty archive has data"));
         }
         let records = parse_record_index(&index_bytes, footer.record_count, footer.original_len)?;
-        if !is_fasta && !records.is_empty() {
+        if header.content_kind == ContentKind::Generic && !records.is_empty() {
             return Err(Error::InvalidLayout("generic archive has records"));
         }
         Ok(Archive {
@@ -179,11 +178,10 @@ impl Archive {
     }
 
     pub fn verify(&mut self) -> Result<VerifyReport, Error> {
-        let is_fasta = self.header.content_kind == ContentKind::Fasta;
-        let mut scanner = if is_fasta {
-            Some(FastaScanner::new())
-        } else {
-            None
+        let mut scanner = match self.header.content_kind {
+            ContentKind::Fasta => Some(StreamScanner::Fasta(FastaScanner::new())),
+            ContentKind::Fastq => Some(StreamScanner::Fastq(FastqScanner::new())),
+            ContentKind::Generic => None,
         };
         let mut hasher = blake3::Hasher::new();
         let mut total = 0u64;
@@ -218,7 +216,7 @@ impl Archive {
             let scanned = scanner.finish(self.footer.original_len);
             if scanned != self.records {
                 return Err(Error::RecordIndexMismatch(
-                    "record index does not match FASTA content",
+                    "record index does not match content",
                 ));
             }
         }
@@ -346,6 +344,27 @@ fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
     })
 }
 
+enum StreamScanner {
+    Fasta(FastaScanner),
+    Fastq(FastqScanner),
+}
+
+impl StreamScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        match self {
+            StreamScanner::Fasta(scanner) => scanner.feed(bytes),
+            StreamScanner::Fastq(scanner) => scanner.feed(bytes),
+        }
+    }
+
+    fn finish(self, original_len: u64) -> Vec<RecordMeta> {
+        match self {
+            StreamScanner::Fasta(scanner) => scanner.finish(original_len),
+            StreamScanner::Fastq(scanner) => scanner.finish(original_len),
+        }
+    }
+}
+
 struct PendingRecord {
     start: u64,
     name: Vec<u8>,
@@ -409,5 +428,147 @@ impl FastaScanner {
             });
         }
         records
+    }
+}
+
+enum FastqPhase {
+    Header,
+    Sequence,
+    Quality,
+}
+
+struct FastqScanner {
+    offset: u64,
+    line: Vec<u8>,
+    line_start: u64,
+    phase: FastqPhase,
+    record_start: u64,
+    name: Vec<u8>,
+    seq_len: u64,
+    qual_len: u64,
+    records: Vec<RecordMeta>,
+    failed: bool,
+}
+
+impl FastqScanner {
+    fn new() -> Self {
+        FastqScanner {
+            offset: 0,
+            line: Vec::new(),
+            line_start: 0,
+            phase: FastqPhase::Header,
+            record_start: 0,
+            name: Vec::new(),
+            seq_len: 0,
+            qual_len: 0,
+            records: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.failed {
+            return;
+        }
+        for &byte in bytes {
+            if byte == b'\n' {
+                let mut line = std::mem::take(&mut self.line);
+                line.push(b'\n');
+                let line_end = self.offset + 1;
+                if !self.failed {
+                    self.process_line(&line, line_end);
+                }
+                line.clear();
+                self.line = line;
+                self.offset = line_end;
+                self.line_start = line_end;
+            } else {
+                self.line.push(byte);
+                self.offset += 1;
+            }
+        }
+    }
+
+    fn process_line(&mut self, line: &[u8], line_end: u64) {
+        let content_len = if line.ends_with(b"\r\n") {
+            line.len() - 2
+        } else if line.ends_with(b"\n") {
+            line.len() - 1
+        } else {
+            line.len()
+        };
+        match self.phase {
+            FastqPhase::Header => {
+                if line.first() != Some(&b'@') {
+                    self.failed = true;
+                    return;
+                }
+                self.record_start = self.line_start;
+                self.name.clear();
+                let mut name_done = false;
+                for &byte in line.iter().skip(1) {
+                    if !name_done {
+                        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                            name_done = true;
+                        } else {
+                            self.name.push(byte);
+                        }
+                    }
+                }
+                self.seq_len = 0;
+                self.qual_len = 0;
+                self.phase = FastqPhase::Sequence;
+            }
+            FastqPhase::Sequence => {
+                if matches!(line.first(), Some(b'+' | b'-')) {
+                    self.phase = FastqPhase::Quality;
+                    self.qual_len = 0;
+                    return;
+                }
+                self.seq_len = match self.seq_len.checked_add(content_len as u64) {
+                    Some(value) => value,
+                    None => {
+                        self.failed = true;
+                        return;
+                    }
+                };
+            }
+            FastqPhase::Quality => {
+                self.qual_len = match self.qual_len.checked_add(content_len as u64) {
+                    Some(value) => value,
+                    None => {
+                        self.failed = true;
+                        return;
+                    }
+                };
+                if self.qual_len > self.seq_len {
+                    self.failed = true;
+                    return;
+                }
+                if self.qual_len == self.seq_len {
+                    let source_len = match line_end.checked_sub(self.record_start) {
+                        Some(value) => value,
+                        None => {
+                            self.failed = true;
+                            return;
+                        }
+                    };
+                    self.records.push(RecordMeta {
+                        source_offset: self.record_start,
+                        source_len,
+                        name: std::mem::take(&mut self.name),
+                    });
+                    self.phase = FastqPhase::Header;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, original_len: u64) -> Vec<RecordMeta> {
+        if !self.failed && !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&line, original_len);
+        }
+        self.records
     }
 }

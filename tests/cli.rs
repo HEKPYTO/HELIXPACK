@@ -50,6 +50,19 @@ fn cli_roundtrip_test_and_info() {
     assert!(stdout.contains("original_bytes: 304"));
     assert!(stdout.contains("records: 4"));
 
+    let output = run(&["list", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec![
+            "0\tseq1\t0\t74",
+            "1\tempty\t74\t14",
+            "2\tseq3\t88\t61",
+            "3\tseq4\t149\t155"
+        ]
+    );
+
     let output = run(&[
         "decompress",
         "-o",
@@ -131,6 +144,53 @@ fn cli_corrupt_input_fails_without_partial_output() {
         .map(|entry| entry.expect("entry").file_name())
         .collect();
     assert_eq!(entries.len(), 2);
+}
+
+#[test]
+fn cli_fastq_roundtrip_info_and_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let archive = dir.path().join("mini.fq.hlx");
+    let input = vector_path("mini.fq");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read(&archive).expect("read archive"),
+        fs::read(vector_path("mini.fq.hlx")).expect("read golden")
+    );
+    let output = run(&["info", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("content_kind: fastq"));
+    assert!(stdout.contains("records: 4"));
+    let output = run(&["list", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec![
+            "0\tr1\t0\t78",
+            "1\tr2\t78\t58",
+            "2\tr4\t136\t14",
+            "3\tr3\t150\t23"
+        ]
+    );
+    let restored = dir.path().join("mini.fq.out");
+    let output = run(&[
+        "decompress",
+        "-o",
+        restored.to_str().expect("path"),
+        archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read(&restored).expect("read restored"),
+        fs::read(&input).expect("read input")
+    );
 }
 
 #[test]

@@ -14,13 +14,15 @@ a record index for random access by record name or ordinal.
 - Mandatory CRC32C per block and a BLAKE3 footer digest over the original stream.
 - 2-bit FASTA stream codec with an IUPAC and lowercase exception stream, a formatting stream,
   RNA alphabet selection, and raw fallback when encoding does not shrink a block.
-- FASTA record index with name and byte range per record.
+- FASTQ stream codec with record-aligned blocks, 2-bit sequence packing, exception stream, plus and
+  minus separator lines, raw and byte-RLE quality streams, and raw fallback.
+- FASTA and FASTQ record indexes with name and byte range per record, exposed by `list`.
 - Deterministic archive bytes, independent of thread count.
 - Rust library and CLI with no runtime dependency on Python or JavaScript.
 - Byte-exact roundtrip on FASTA, FASTQ, and arbitrary input bytes.
 
-FASTA blocks use the stream codec when it is smaller and the raw codec otherwise; generic and FASTQ
-inputs currently use raw blocks.
+FASTA and FASTQ blocks use their stream codec when it is smaller and the raw codec otherwise;
+generic inputs use raw blocks.
 
 ## Prerequisites and quick start
 
@@ -31,6 +33,7 @@ cargo build --release
 target/release/helixpack compress -o genome.hlx genome.fa
 target/release/helixpack test genome.hlx
 target/release/helixpack info genome.hlx
+target/release/helixpack list genome.hlx
 target/release/helixpack decompress -o genome.fa.out genome.hlx
 ```
 
@@ -38,7 +41,7 @@ target/release/helixpack decompress -o genome.fa.out genome.hlx
 
 | Check | Result | Reproduce |
 |---|---|---|
-| Byte-exact roundtrip corpus | pass | `./scripts/roundtrip-corpus.sh` |
+| Byte-exact roundtrip corpus (FASTA, FASTQ, arbitrary bytes) | pass | `./scripts/roundtrip-corpus.sh` |
 | Deterministic archive bytes across thread counts | pass | `./scripts/check-determinism.sh` |
 | Corruption and truncation rejection | pass | `cargo test` |
 | Container, codec, and golden vector tests | pass | `cargo test` |
@@ -50,13 +53,31 @@ bold. Losses are kept in the table.
 
 | Tool | Archive bytes | Ratio | Compress ms | Decompress ms |
 |---|---|---|---|---|
-| helixpack | **1,160,678** | **4.0563** | 93 | 127 |
-| gzip -9 | 1,387,088 | 3.3942 | 7,187 | 25 |
-| zstd -19 | 1,315,192 | 3.5797 | 3,705 | 7 |
-| GenZ checksum | 1,160,727 | 4.0561 | **8** | **4** |
+| helixpack | **1,160,678** | **4.0563** | 107 | 187 |
+| gzip -9 | 1,387,088 | 3.3942 | 7,197 | 19 |
+| zstd -19 | 1,315,192 | 3.5797 | 3,846 | 7 |
+| GenZ checksum | 1,160,727 | 4.0561 | **7** | **4** |
 
-Input: NC_000913.3, 4,708,035 bytes, SHA-256
-`6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7`. Host: 13th Gen Intel(R)
+### FASTQ DRR185769_1 benchmark
+
+Lower is better for archive bytes and times; higher is better for ratio. The best result per metric is
+bold. Losses are kept in the table.
+
+| Tool | Archive bytes | Ratio | Compress ms | Decompress ms |
+|---|---|---|---|---|
+| helixpack | 12,476,207 | 1.8308 | 382 | 598 |
+| gzip -9 | 6,606,733 | 3.4573 | 13,003 | 117 |
+| zstd -19 | **4,422,772** | **5.1645** | 19,541 | 32 |
+| GenZ checksum | 7,276,402 | 3.1391 | **32** | **41** |
+
+The whole-stream quality candidate comparison on this FASTQ is 10,878,136 bytes for raw quality and
+6,886,639 bytes for a byte-RLE quality estimate (the codec resets runs at 8 MiB block boundaries).
+helixpack selects byte-RLE and still loses to GenZ and zstd mainly because quality encoding and record
+index overhead are larger.
+
+Inputs: NC_000913.3, 4,708,035 bytes, SHA-256
+`6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7`; DRR185769_1, 22,841,338 bytes,
+SHA-256 `b21954d67bfbbb62219472adef534e28db76a79f47625909f3c05bfa8df09b68`. Host: 13th Gen Intel(R)
 Core(TM) i9-13900K, 33,386,418,176 bytes RAM, 4 threads. Values are the minimum of 5 runs. Exact
 commands and machine-readable values are in [benches/baseline.json](benches/baseline.json); regenerate
 with `./scripts/bench.sh`.
@@ -73,13 +94,14 @@ with `./scripts/bench.sh`.
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
- cargo test
- cargo deny check
- ./scripts/fetch-ecoli.sh
- ./scripts/roundtrip-corpus.sh
- ./scripts/check-determinism.sh
- ./scripts/check-bench.sh
- ./scripts/bench.sh
+cargo test
+cargo deny check
+./scripts/fetch-ecoli.sh
+./scripts/fetch-fastq.sh
+./scripts/roundtrip-corpus.sh
+./scripts/check-determinism.sh
+./scripts/check-bench.sh
+./scripts/bench.sh
 ```
 
 ## Documentation
@@ -87,7 +109,7 @@ cargo clippy --all-targets -- -D warnings
 - [src/README.md](src/README.md): source module map.
 - [tests/README.md](tests/README.md): test layout and golden vectors.
 - [scripts/README.md](scripts/README.md): corpus, determinism, benchmark, and data fetch scripts.
-- [benches/README.md](benches/README.md): committed E. coli benchmark baseline and commands.
+- [benches/README.md](benches/README.md): committed FASTA and FASTQ benchmark baseline and commands.
 
 ## License
 

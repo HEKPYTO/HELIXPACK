@@ -4,8 +4,9 @@ use crate::archive::reader::Archive;
 use crate::codec;
 use crate::error::Error;
 use crate::format::{
-    BLOCK_ENTRY_LEN, BLOCK_TARGET, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header, RecordMeta,
-    encode_block_entry, encode_footer, encode_header, encode_record_entry, metadata_crc32c,
+    BLOCK_ENTRY_LEN, BLOCK_TARGET, BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header,
+    RecordMeta, encode_block_entry, encode_footer, encode_header, encode_record_entry,
+    metadata_crc32c,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -42,13 +43,7 @@ impl Archive {
         let first_len = input.read(&mut first)?;
         let content_kind = match options.content_kind {
             Some(kind) => kind,
-            None => {
-                if first_len == 1 && first[0] == b'>' {
-                    ContentKind::Fasta
-                } else {
-                    ContentKind::Generic
-                }
-            }
+            None => detect_kind(first_len, first[0]),
         };
         let header_bytes = encode_header(Header { content_kind });
         output.write_all(&header_bytes)?;
@@ -60,13 +55,23 @@ impl Archive {
         let total_raw = match content_kind {
             ContentKind::Generic => write_generic(
                 &mut input,
-                &mut output,
                 first[..first_len].as_ref(),
+                0,
+                &mut output,
                 &mut entries,
                 &mut hasher,
                 &mut total_stored,
             )?,
             ContentKind::Fasta => write_fasta(
+                &mut input,
+                first[..first_len].as_ref(),
+                &mut output,
+                &mut entries,
+                &mut records,
+                &mut hasher,
+                &mut total_stored,
+            )?,
+            ContentKind::Fastq => write_fastq(
                 &mut input,
                 first[..first_len].as_ref(),
                 &mut output,
@@ -137,29 +142,34 @@ impl Archive {
     }
 }
 
+fn detect_kind(first_len: usize, first_byte: u8) -> ContentKind {
+    if first_len == 1 && first_byte == b'>' {
+        ContentKind::Fasta
+    } else if first_len == 1 && first_byte == b'@' {
+        ContentKind::Fastq
+    } else {
+        ContentKind::Generic
+    }
+}
+
 fn write_generic<R: Read, W: Write>(
     input: &mut R,
-    output: &mut W,
     first: &[u8],
-    entries: &mut Vec<crate::format::BlockEntry>,
+    start_offset: u64,
+    output: &mut W,
+    entries: &mut Vec<BlockEntry>,
     hasher: &mut blake3::Hasher,
     total_stored: &mut u64,
 ) -> Result<u64, Error> {
-    let kind = ContentKind::Generic;
     let mut block = Vec::with_capacity(BLOCK_TARGET);
     block.extend_from_slice(first);
     let mut total_raw = 0u64;
     loop {
         if block.len() == BLOCK_TARGET {
-            write_block(
-                kind,
-                output,
-                &block,
-                total_raw,
-                entries,
-                hasher,
-                total_stored,
-            )?;
+            let source_offset = start_offset
+                .checked_add(total_raw)
+                .ok_or(Error::InvalidLayout("source offset overflow"))?;
+            write_raw_block(output, &block, source_offset, entries, hasher, total_stored)?;
             total_raw = total_raw
                 .checked_add(block.len() as u64)
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -174,15 +184,10 @@ fn write_generic<R: Read, W: Write>(
         }
     }
     if !block.is_empty() {
-        write_block(
-            kind,
-            output,
-            &block,
-            total_raw,
-            entries,
-            hasher,
-            total_stored,
-        )?;
+        let source_offset = start_offset
+            .checked_add(total_raw)
+            .ok_or(Error::InvalidLayout("source offset overflow"))?;
+        write_raw_block(output, &block, source_offset, entries, hasher, total_stored)?;
         total_raw = total_raw
             .checked_add(block.len() as u64)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -190,11 +195,64 @@ fn write_generic<R: Read, W: Write>(
     Ok(total_raw)
 }
 
+fn write_raw_block<W: Write>(
+    output: &mut W,
+    raw: &[u8],
+    source_offset: u64,
+    entries: &mut Vec<BlockEntry>,
+    hasher: &mut blake3::Hasher,
+    total_stored: &mut u64,
+) -> Result<(), Error> {
+    hasher.update(raw);
+    let len = raw.len() as u64;
+    let entry = BlockEntry {
+        source_offset,
+        raw_len: len,
+        stored_len: len,
+        crc32c: crc32c::crc32c(raw),
+        codec_id: codec::CODEC_RAW,
+    };
+    output.write_all(raw)?;
+    *total_stored = total_stored
+        .checked_add(len)
+        .ok_or(Error::InvalidLayout("stored length overflow"))?;
+    entries.push(entry);
+    Ok(())
+}
+
+fn write_block<W: Write>(
+    kind: ContentKind,
+    output: &mut W,
+    raw: &[u8],
+    source_offset: u64,
+    entries: &mut Vec<BlockEntry>,
+    hasher: &mut blake3::Hasher,
+    total_stored: &mut u64,
+) -> Result<(), Error> {
+    hasher.update(raw);
+    let (codec_id, stored) = codec::encode_block(kind, raw);
+    let raw_len = raw.len() as u64;
+    let stored_len = stored.len() as u64;
+    let entry = BlockEntry {
+        source_offset,
+        raw_len,
+        stored_len,
+        crc32c: crc32c::crc32c(&stored),
+        codec_id,
+    };
+    output.write_all(&stored)?;
+    *total_stored = total_stored
+        .checked_add(stored_len)
+        .ok_or(Error::InvalidLayout("stored length overflow"))?;
+    entries.push(entry);
+    Ok(())
+}
+
 fn write_fasta<R: Read, W: Write>(
     input: &mut R,
     first: &[u8],
     output: &mut W,
-    entries: &mut Vec<crate::format::BlockEntry>,
+    entries: &mut Vec<BlockEntry>,
     records: &mut Vec<RecordMeta>,
     hasher: &mut blake3::Hasher,
     total_stored: &mut u64,
@@ -223,7 +281,7 @@ fn write_fasta<R: Read, W: Write>(
             pending = Some(RecordMeta {
                 source_offset: line_offset,
                 source_len: 0,
-                name: parse_fasta_name(&line),
+                name: parse_header_name(&line, b'>'),
             });
         }
         if !block.is_empty() && block.len() + line.len() > BLOCK_TARGET {
@@ -272,36 +330,174 @@ fn write_fasta<R: Read, W: Write>(
     Ok(read_bytes)
 }
 
-fn write_block<W: Write>(
-    kind: ContentKind,
-    output: &mut W,
-    raw: &[u8],
-    source_offset: u64,
-    entries: &mut Vec<crate::format::BlockEntry>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
-) -> Result<(), Error> {
-    hasher.update(raw);
-    let (codec_id, stored) = codec::encode_block(kind, raw);
-    let raw_len = raw.len() as u64;
-    let stored_len = stored.len() as u64;
-    let entry = crate::format::BlockEntry {
-        source_offset,
-        raw_len,
-        stored_len,
-        crc32c: crc32c::crc32c(&stored),
-        codec_id,
-    };
-    output.write_all(&stored)?;
-    *total_stored = total_stored
-        .checked_add(stored_len)
-        .ok_or(Error::InvalidLayout("stored length overflow"))?;
-    entries.push(entry);
-    Ok(())
+enum RecordRead {
+    Eof,
+    Record { bytes: Vec<u8>, name: Vec<u8> },
+    Malformed { consumed: Vec<u8> },
 }
 
-fn parse_fasta_name(line: &[u8]) -> Vec<u8> {
+fn write_fastq<R: Read, W: Write>(
+    input: &mut R,
+    first: &[u8],
+    output: &mut W,
+    entries: &mut Vec<BlockEntry>,
+    records: &mut Vec<RecordMeta>,
+    hasher: &mut blake3::Hasher,
+    total_stored: &mut u64,
+) -> Result<u64, Error> {
+    let kind = ContentKind::Fastq;
+    let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
+    let mut block = Vec::new();
+    let mut read_bytes = 0u64;
+    let mut flushed_bytes = 0u64;
+    loop {
+        match read_fastq_record(&mut reader)? {
+            RecordRead::Eof => break,
+            RecordRead::Record { bytes, name } => {
+                let record_len = bytes.len() as u64;
+                let record_start = read_bytes;
+                if !block.is_empty() && block.len() + bytes.len() > BLOCK_TARGET {
+                    write_block(
+                        kind,
+                        output,
+                        &block,
+                        flushed_bytes,
+                        entries,
+                        hasher,
+                        total_stored,
+                    )?;
+                    flushed_bytes = flushed_bytes
+                        .checked_add(block.len() as u64)
+                        .ok_or(Error::InvalidLayout("raw length overflow"))?;
+                    block.clear();
+                }
+                block.extend_from_slice(&bytes);
+                read_bytes = read_bytes
+                    .checked_add(record_len)
+                    .ok_or(Error::InvalidLayout("raw length overflow"))?;
+                records.push(RecordMeta {
+                    source_offset: record_start,
+                    source_len: record_len,
+                    name,
+                });
+            }
+            RecordRead::Malformed { consumed } => {
+                if !block.is_empty() {
+                    write_block(
+                        kind,
+                        output,
+                        &block,
+                        flushed_bytes,
+                        entries,
+                        hasher,
+                        total_stored,
+                    )?;
+                    flushed_bytes = flushed_bytes
+                        .checked_add(block.len() as u64)
+                        .ok_or(Error::InvalidLayout("raw length overflow"))?;
+                    block.clear();
+                }
+                let mut remainder = Cursor::new(consumed).chain(&mut reader);
+                let extra = write_generic(
+                    &mut remainder,
+                    &[],
+                    flushed_bytes,
+                    output,
+                    entries,
+                    hasher,
+                    total_stored,
+                )?;
+                flushed_bytes = flushed_bytes
+                    .checked_add(extra)
+                    .ok_or(Error::InvalidLayout("raw length overflow"))?;
+                read_bytes = flushed_bytes;
+                break;
+            }
+        }
+    }
+    if !block.is_empty() {
+        write_block(
+            kind,
+            output,
+            &block,
+            flushed_bytes,
+            entries,
+            hasher,
+            total_stored,
+        )?;
+        flushed_bytes = flushed_bytes
+            .checked_add(block.len() as u64)
+            .ok_or(Error::InvalidLayout("raw length overflow"))?;
+    }
+    if flushed_bytes != read_bytes {
+        return Err(Error::InvalidLayout("block coverage mismatch"));
+    }
+    Ok(read_bytes)
+}
+
+fn read_fastq_record<R: BufRead>(reader: &mut R) -> Result<RecordRead, Error> {
+    let mut header = Vec::new();
+    if reader.read_until(b'\n', &mut header)? == 0 {
+        return Ok(RecordRead::Eof);
+    }
+    if header.first() != Some(&b'@') {
+        return Ok(RecordRead::Malformed { consumed: header });
+    }
+    let name = parse_header_name(&header, b'@');
+    let mut record = header;
+    let mut line = Vec::new();
+    let mut seq_total = 0u64;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(RecordRead::Malformed { consumed: record });
+        }
+        record.extend_from_slice(&line);
+        if matches!(line.first(), Some(b'+' | b'-')) {
+            break;
+        }
+        seq_total = seq_total
+            .checked_add(line_content_len(&line) as u64)
+            .ok_or(Error::InvalidLayout("sequence length overflow"))?;
+    }
+    let mut qual_total = 0u64;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(RecordRead::Malformed { consumed: record });
+        }
+        record.extend_from_slice(&line);
+        qual_total = qual_total
+            .checked_add(line_content_len(&line) as u64)
+            .ok_or(Error::InvalidLayout("quality length overflow"))?;
+        if qual_total > seq_total {
+            return Ok(RecordRead::Malformed { consumed: record });
+        }
+        if qual_total == seq_total {
+            break;
+        }
+    }
+    Ok(RecordRead::Record {
+        bytes: record,
+        name,
+    })
+}
+
+fn line_content_len(line: &[u8]) -> usize {
+    if line.ends_with(b"\r\n") {
+        line.len() - 2
+    } else if line.ends_with(b"\n") {
+        line.len() - 1
+    } else {
+        line.len()
+    }
+}
+
+fn parse_header_name(line: &[u8], marker: u8) -> Vec<u8> {
     let mut name = Vec::new();
+    if line.first() != Some(&marker) {
+        return name;
+    }
     for &byte in line.iter().skip(1) {
         if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
             break;

@@ -1,0 +1,13 @@
+# cli
+
+[mod.rs](mod.rs) defines the `helixpack` command line with clap.
+
+| Command | Behavior |
+|---|---|
+| `compress [-t N] [-o OUT] IN` | create an archive; writes to stdout when `-o` is omitted |
+| `decompress [-o OUT] IN` | verify, then restore original bytes; writes to stdout when `-o` is omitted |
+| `test IN` | verify block checksums, digest, and record index |
+| `info IN` | print format version, content kind, sizes, block and record counts, digest |
+
+File outputs use a temporary file in the destination directory and an atomic rename. Exit codes are 0
+for success, 1 for corruption or I/O errors, and 2 for usage errors.

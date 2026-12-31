@@ -1,0 +1,216 @@
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use clap::{Parser, Subcommand};
+
+use crate::archive::{Archive, Options};
+use crate::error::Error;
+use crate::format::ContentKind;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Parser)]
+#[command(
+    name = "helixpack",
+    version,
+    about = "Lossless, seekable archive for FASTA and FASTQ files"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Compress {
+        #[arg(short = 't', long = "threads", default_value_t = 1)]
+        threads: usize,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        input: PathBuf,
+    },
+    Decompress {
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        input: PathBuf,
+    },
+    Test {
+        input: PathBuf,
+    },
+    Info {
+        input: PathBuf,
+    },
+}
+
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Compress {
+            threads,
+            output,
+            input,
+        } => compress(threads, output, input),
+        Command::Decompress { output, input } => decompress(output, input),
+        Command::Test { input } => test_archive(input),
+        Command::Info { input } => info_archive(input),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("helixpack: {err}");
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+fn compress(threads: usize, output: Option<PathBuf>, input: PathBuf) -> Result<(), Error> {
+    if threads == 0 {
+        return Err(Error::Usage("threads must be at least 1".into()));
+    }
+    let options = Options {
+        content_kind: None,
+        threads,
+    };
+    let reader = BufReader::new(File::open(&input)?);
+    match output {
+        Some(path) => {
+            write_atomic(&path, |file| {
+                let mut writer = BufWriter::new(file);
+                Archive::create(reader, &mut writer, options)?;
+                writer.flush()?;
+                Ok(())
+            })?;
+        }
+        None => {
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            Archive::create(reader, &mut writer, options)?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn decompress(output: Option<PathBuf>, input: PathBuf) -> Result<(), Error> {
+    let mut archive = Archive::open(&input)?;
+    archive.verify()?;
+    match output {
+        Some(path) => {
+            write_atomic(&path, |file| {
+                let mut writer = BufWriter::new(file);
+                archive.decompress_to(&mut writer)?;
+                writer.flush()?;
+                Ok(())
+            })?;
+        }
+        None => {
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            archive.decompress_to(&mut writer)?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn test_archive(input: PathBuf) -> Result<(), Error> {
+    let mut archive = Archive::open(&input)?;
+    let report = archive.verify()?;
+    println!(
+        "OK: {} blocks, {} records, {} bytes",
+        report.block_count, report.record_count, report.original_len
+    );
+    Ok(())
+}
+
+fn info_archive(input: PathBuf) -> Result<(), Error> {
+    let archive = Archive::open(&input)?;
+    let kind = match archive.content_kind() {
+        ContentKind::Generic => "generic",
+        ContentKind::Fasta => "fasta",
+    };
+    println!("format: helixpack v1.0");
+    println!("content_kind: {kind}");
+    println!("original_bytes: {}", archive.original_len());
+    println!("archive_bytes: {}", archive.archive_len());
+    println!("blocks: {}", archive.block_count());
+    println!("records: {}", archive.record_count());
+    println!("digest: {}", hex(&archive.digest()));
+    Ok(())
+}
+
+fn create_temp(path: &Path) -> Result<(PathBuf, File), Error> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| OsString::from("helixpack-output"));
+    for _ in 0..16 {
+        let mut candidate = OsString::from(".");
+        candidate.push(&file_name);
+        candidate.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp_path = parent.join(candidate);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create temporary output file",
+    )))
+}
+
+fn write_atomic<T>(
+    path: &Path,
+    action: impl FnOnce(&mut File) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (temp_path, mut file) = create_temp(path)?;
+    let result = action(&mut file);
+    match result {
+        Ok(value) => {
+            if let Err(err) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(&temp_path);
+                return Err(Error::Io(err));
+            }
+            drop(file);
+            if let Err(err) = fs::rename(&temp_path, path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(Error::Io(err));
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            Err(err)
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}

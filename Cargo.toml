@@ -1,0 +1,28 @@
+[package]
+name = "helixpack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Lossless, seekable archive for FASTA and FASTQ files"
+readme = "README.md"
+
+[lib]
+name = "helixpack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "helixpack"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+crc32c = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

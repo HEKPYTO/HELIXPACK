@@ -1,0 +1,10 @@
+>seq1 description with spaces
+ACGTRYSWKMBDHVNacgtryswkmbdhvn-.
+ACGTACGT
+
+>empty record
+>seq3 mixed endings
+ACGTRYACGTACGTACGTACGT
+acgtryswkmbdhvn
+>seq4 header 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
+ACGTNNNNacgt-ACGT

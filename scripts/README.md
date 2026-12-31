@@ -4,10 +4,11 @@ All scripts are bash with `set -euo pipefail` and use the debug binary at `targe
 unless `HELIXPACK_BIN` is set.
 
 - `fetch-ecoli.sh`: downloads the pinned NC_000913.3 FASTA into `target/test-data/NC_000913.3.fa`,
-  verifies its SHA-256, and skips the download when the verified file already exists.
+  verifies its SHA-256, skips the download when the verified file already exists, and retries
+  transient IPv4 network failures.
 - `fetch-fastq.sh`: downloads the pinned DRR185769_1 FASTQ into
-  `target/test-data/DRR185769_1.fastq`, verifies its SHA-256, and skips the download when the
-  verified file already exists.
+  `target/test-data/DRR185769_1.fastq`, verifies its SHA-256, skips the download when the verified
+  file already exists, and retries transient IPv4 network failures.
 - `roundtrip-corpus.sh`: compresses, verifies, decompresses, and byte-compares a synthetic FASTA file,
   a synthetic FASTQ file, a 256-byte binary file, and the pinned E. coli file when present. It also
   checks thread-count determinism, a byte-flip corruption case, a truncation case, and that no partial

@@ -16,7 +16,7 @@ fi
 gzip_tmp="$dest.gz.download.$$"
 fastq_tmp="$dest.download.$$"
 trap 'rm -f "$gzip_tmp" "$fastq_tmp"' EXIT
-curl -fsSL "$url" -o "$gzip_tmp"
+curl -4 -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 180 "$url" -o "$gzip_tmp"
 gzip -dc "$gzip_tmp" > "$fastq_tmp"
 actual="$(sha256sum "$fastq_tmp" | cut -d' ' -f1)"
 if [ "$actual" != "$expected" ]; then

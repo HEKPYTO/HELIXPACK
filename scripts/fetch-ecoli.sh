@@ -15,7 +15,7 @@ fi
 
 tmp="$dest.download.$$"
 trap 'rm -f "$tmp"' EXIT
-curl -fsSL "$url" -o "$tmp"
+curl -4 -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 180 "$url" -o "$tmp"
 actual="$(sha256sum "$tmp" | cut -d' ' -f1)"
 if [ "$actual" != "$expected" ]; then
   echo "ecoli: checksum mismatch: $actual" >&2

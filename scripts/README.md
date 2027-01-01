@@ -1,7 +1,8 @@
 # scripts
 
-All scripts are bash with `set -euo pipefail` and use the debug binary at `target/debug/helixpack`
-unless `HELIXPACK_BIN` is set.
+All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
+`target/debug/helixpack`, except `check-bench.sh` and `bench.sh`, which default to
+`target/release/helixpack`. `HELIXPACK_BIN` overrides the binary path.
 
 - `fetch-ecoli.sh`: downloads the pinned NC_000913.3 FASTA into `target/test-data/NC_000913.3.fa`,
   verifies its SHA-256, skips the download when the verified file already exists, and retries
@@ -11,14 +12,16 @@ unless `HELIXPACK_BIN` is set.
   file already exists, and retries transient IPv4 network failures.
 - `roundtrip-corpus.sh`: compresses, verifies, decompresses, and byte-compares a synthetic FASTA file,
   a synthetic FASTQ file, a 256-byte binary file, and the pinned E. coli file when present. It also
-  checks thread-count determinism, a byte-flip corruption case, a truncation case, and that no partial
+  checks archive determinism, a byte-flip corruption case, a truncation case, and that no partial
   output remains after a failed decompress.
 - `check-determinism.sh`: builds a FASTA input larger than the 8 MiB block target, compresses it with
-  1, 4, and 8 threads, compares the archive bytes, then verifies and roundtrips the result.
-- `bench.sh`: builds the release binary and the GenZ reference binary, times minimum-of-five
-  compress and decompress runs for helixpack, gzip -9, zstd -19, and GenZ checksum on the pinned
-  E. coli FASTA and DRR185769_1 FASTQ, verifies every output byte-exactly, writes
-  `benches/baseline.json`, and prints comparison tables.
+  `--threads` set to 1, 4, and 8, compares the archive bytes, then verifies and roundtrips the
+  result.
+- `bench.sh`: builds the release binary. It clones the GenZ reference at commit
+  `6247e3913b5ef039438caa7bf05ebfb1e073ac26` and builds it. It times minimum-of-five compress and
+  decompress runs for helixpack, gzip -9, zstd -19, and GenZ checksum on the pinned E. coli FASTA
+  and DRR185769_1 FASTQ. It verifies every output byte for byte, writes `benches/baseline.json`,
+  and prints comparison tables.
 - `check-bench.sh`: runs the release binary on both datasets and fails when helixpack archive size
   regresses by more than 5 percent against the baseline; for E. coli it also fails when the archive
   is larger than GenZ or zstd size. It prints the timing ratio against the committed baseline on the

@@ -1,61 +1,87 @@
 # HelixPack
 
-![version](https://img.shields.io/badge/version-0.1.0-blue)
-![Rust](https://img.shields.io/badge/Rust-1.88-orange)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
+![rust](https://img.shields.io/badge/rust-1.88%2B-orange)
+![version](https://img.shields.io/badge/version-0.1.0-green)
 
 HelixPack is a lossless, seekable archive for FASTA and FASTQ files. It preserves every input byte,
-including headers, IUPAC codes, lowercase bases, gaps, line wrapping, line endings, and quality scores.
-It stores a checksum for every block and a BLAKE3 digest of the complete original stream, and it carries
-a record index for random access by record name or ordinal.
+including headers, IUPAC codes, lowercase bases, gaps, line wrapping, line endings, and quality
+scores. Every block carries a CRC32C checksum. The footer carries a BLAKE3 digest of the original
+stream. A record index supports random access by record name or ordinal.
 
-## Features
+Paper:
 
-- Canonical v1 container layout with little-endian integers.
-- Mandatory CRC32C per block and a BLAKE3 footer digest over the original stream.
-- 2-bit FASTA stream codec with an IUPAC and lowercase exception stream, a formatting stream,
-  RNA alphabet selection, and raw fallback when encoding does not shrink a block.
-- FASTQ stream codec with record-aligned blocks, 2-bit sequence packing, exception stream, plus and
-  minus separator lines, raw and byte-RLE quality streams, and raw fallback.
-- FASTA and FASTQ record indexes with name and byte range per record, exposed by `list` and
-  `extract` with block seeking.
-- Fuzz targets for container parsing, block decoding, record index parsing, and CLI arguments.
-- Deterministic archive bytes, independent of thread count.
-- Rust library and CLI with no runtime dependency on Python or JavaScript.
-- Byte-exact roundtrip on FASTA, FASTQ, and arbitrary input bytes.
+> Anushka Ravishankar Venkatdas, Adrian Tkachenko, Allison Kim, Aman Syed, Farah
+> Silk, Jood Jumah, Isaiah Bryant, Mohammed Alser, *GenZ: Universal Compression
+> of FASTA, FASTQ, and FASTR representations*, arXiv:2612.37945, 22 December
+> 2026. https://arxiv.org/abs/2612.37945
 
-FASTA and FASTQ blocks use their stream codec when it is smaller and the raw codec otherwise;
-generic inputs use raw blocks.
+Independent work. Not affiliated with or endorsed by the GenZ authors.
 
-## Prerequisites and quick start
+HelixPack is a clean-room implementation written from the published paper and byte-level
+observations of archives. No GenZ source code was copied.
 
-Prerequisites: a stable Rust toolchain (1.88 or newer) with Cargo.
+## What it does
+
+- Archives FASTA, FASTQ, and arbitrary byte streams in a versioned container. FASTA and FASTQ
+  blocks use a 2-bit sequence codec with lossless exception and formatting streams when the result
+  is smaller than the raw block.
+- Preserves headers, IUPAC codes, lowercase bases, gaps, line wrapping, line endings, separator
+  lines, and quality scores byte for byte.
+- Stores a mandatory CRC32C per block, a metadata CRC32C, a BLAKE3 digest of the original stream,
+  and a record index.
+- Provides `list` and `extract` by record name or zero-based ordinal. Extraction reads only blocks
+  that overlap the selected record.
+- Writes archives to stdout when `-o` is omitted.
+- Provides a Rust library, CLI, `info --json`, and a C ABI static library. No Python or JavaScript
+  runtime is required.
+
+## Scope and compatibility
+
+| Area | Status | Notes |
+|---|---|---|
+| 2-bit ACGT packing | Implemented | FASTA and FASTQ sequence streams pack DNA bases in 2 bits. RNA alphabet selection is also implemented. |
+| IUPAC, lowercase, and formatting exceptions | Implemented | Exception and formatting streams keep IUPAC codes, lowercase bases, gaps, line wraps, and line endings byte-exact. |
+| Deterministic output | Implemented | The same input and options produce identical archive bytes. |
+| Threaded compression | Not implemented | `-t` and `--threads` accept values of 1 or more, but this release compresses on one thread. |
+| FASTA and FASTQ archive | Implemented | v1 container with a record index, block checksums, listing, and extraction. |
+| FASTR representation | Not implemented | HelixPack accepts FASTA, FASTQ, and arbitrary bytes only. |
+| GenZ ACGTN rewrite mode | Not implemented | HelixPack does not rewrite sequences to ACGTN for generic compressors. |
+| `.genz` archive compatibility | Incompatible | HelixPack reads and writes only HelixPack v1 archives. |
+| FASTQ quality encoding | Implemented, with losses | Raw and byte-RLE quality streams exist. On DRR185769_1, HelixPack archives are larger than zstd and GenZ. |
+| Per-block CRC32C | Always on | Mandatory on every block, plus a metadata CRC32C over the header, block table, record index, and footer fields. |
+| BLAKE3 stream digest | Implemented | The footer stores a BLAKE3 digest of the original byte stream. |
+| Record index and block seeking | Implemented | `list` and `extract` use record metadata. Extraction reads only overlapping blocks. |
+| JSON info and C ABI | Implemented | `info --json` emits one JSON line. `helixpack.h` exposes open, list, extract, and close. |
+
+## Quick start
+
+Prerequisites: Rust 1.88 or newer with Cargo. `cargo install` places `helixpack` in `~/.cargo/bin`.
+Keep that directory on `PATH`. Run these commands from the repository root.
 
 ```sh
-cargo build --release
-target/release/helixpack compress -o genome.hlx genome.fa
-target/release/helixpack test genome.hlx
-target/release/helixpack info genome.hlx
-target/release/helixpack list genome.hlx
-target/release/helixpack extract --record seq1 --stdout genome.hlx
-target/release/helixpack decompress -o genome.fa.out genome.hlx
+cargo install --path . --locked
+printf '>seq1\nACGTRYNacgt\n' > genome.fa
+helixpack compress -o genome.hlx genome.fa
+helixpack test genome.hlx
+helixpack info --json genome.hlx
+helixpack list genome.hlx
+helixpack extract --record seq1 -o seq1.fa genome.hlx
+cmp seq1.fa genome.fa
+helixpack decompress -o genome.fa.out genome.hlx
+cmp genome.fa genome.fa.out
 ```
 
-## Results
+Prebuilt release archives for Linux x86-64 and macOS arm64 are listed under [Release](#release).
 
-| Check | Result | Reproduce |
-|---|---|---|
-| Byte-exact roundtrip corpus (FASTA, FASTQ, arbitrary bytes) | pass | `./scripts/roundtrip-corpus.sh` |
-| Deterministic archive bytes across thread counts | pass | `./scripts/check-determinism.sh` |
-| Corruption and truncation rejection | pass | `cargo test` |
-| Record extraction and block seeking | pass | `cargo test` |
-| C ABI smoke test | pass | `./scripts/check-c-abi.sh` |
-| Container, codec, and golden vector tests | pass | `cargo test` |
+## Benchmarks
 
-### E. coli K-12 MG1655 benchmark
+Both tables compare helixpack with `gzip -9`, `zstd -19`, and GenZ with checksums. Bold marks the
+best result per metric, and losses are kept in the tables.
 
-Lower is better for archive bytes and times; higher is better for ratio. The best result per metric is
-bold. Losses are kept in the table.
+### E. coli K-12 MG1655
+
+Lower is better for archive bytes and times. Higher is better for ratio.
 
 | Tool | Archive bytes | Ratio | Compress ms | Decompress ms |
 |---|---|---|---|---|
@@ -64,50 +90,112 @@ bold. Losses are kept in the table.
 | zstd -19 | 1,315,192 | 3.5797 | 3,846 | 7 |
 | GenZ checksum | 1,160,727 | 4.0561 | **7** | **4** |
 
-### FASTQ DRR185769_1 benchmark
+### FASTQ DRR185769_1
 
-Lower is better for archive bytes and times; higher is better for ratio. The best result per metric is
-bold. Losses are kept in the table.
+Lower is better for archive bytes and times. Higher is better for ratio.
 
 | Tool | Archive bytes | Ratio | Compress ms | Decompress ms |
 |---|---|---|---|---|
 | helixpack | 12,476,207 | 1.8308 | 382 | 598 |
 | gzip -9 | 6,606,733 | 3.4573 | 13,003 | 117 |
-| zstd -19 | **4,422,772** | **5.1645** | 19,541 | 32 |
-| GenZ checksum | 7,276,402 | 3.1391 | **32** | **41** |
+| zstd -19 | **4,422,772** | **5.1645** | 19,541 | **32** |
+| GenZ checksum | 7,276,402 | 3.1391 | **32** | 41 |
 
 The whole-stream quality candidate comparison on this FASTQ is 10,878,136 bytes for raw quality and
-6,886,639 bytes for a byte-RLE quality estimate (the codec resets runs at 8 MiB block boundaries).
-helixpack selects byte-RLE and still loses to GenZ and zstd mainly because quality encoding and record
-index overhead are larger.
+6,886,639 bytes for a byte-RLE quality estimate. The codec resets runs at 8 MiB block boundaries.
+HelixPack selects byte-RLE and still loses to GenZ and zstd because quality encoding and record index
+overhead are larger.
 
-Inputs: NC_000913.3, 4,708,035 bytes, SHA-256
-`6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7`; DRR185769_1, 22,841,338 bytes,
-SHA-256 `b21954d67bfbbb62219472adef534e28db76a79f47625909f3c05bfa8df09b68`. Host: 13th Gen Intel(R)
-Core(TM) i9-13900K, 33,386,418,176 bytes RAM, 4 threads. Values are the minimum of 5 runs. Exact
-commands and machine-readable values are in [benches/baseline.json](benches/baseline.json); regenerate
-with `./scripts/bench.sh`.
+Reference GenZ results use [ALSER-Lab/GenZ](https://github.com/ALSER-Lab/GenZ) at commit
+`6247e3913b5ef039438caa7bf05ebfb1e073ac26` with `--checksum`. Those GenZ runs used four threads. The
+helixpack, gzip -9, and zstd -19 runs used one thread. This release does not implement multithreaded
+HelixPack compression. Inputs: NC_000913.3, 4,708,035 bytes, SHA-256
+`6b195feda4c66140f6762742eb8b30c2652f02b45878b174f5b00ef85ecc95d7`. DRR185769_1, 22,841,338
+bytes, SHA-256 `b21954d67bfbbb62219472adef534e28db76a79f47625909f3c05bfa8df09b68`. Host: 13th
+Gen Intel(R) Core(TM) i9-13900K, 33,386,418,176 bytes RAM. Values are the minimum of 5 runs. Exact
+commands and machine-readable values are in [benches/baseline.json](benches/baseline.json).
+Regenerate them with `./scripts/bench.sh`.
+
+## Trust model
+
+- Roundtrip is byte-exact for FASTA, FASTQ, and arbitrary bytes. Every header, IUPAC code,
+  lowercase base, gap, line wrap, line ending, separator line, and quality score is restored
+  unchanged.
+- Integrity is mandatory. Each block stores a CRC32C over its stored bytes. Metadata carries a
+  CRC32C over the header, block table, record index, and footer fields. The footer stores a BLAKE3
+  digest of the original stream. `test` and `decompress` verify every block, the stream digest, and
+  the record index.
+- Metadata damage and truncation are rejected on open. Data corruption in block payloads is
+  rejected when those bytes are read. `extract` checks the CRC32C of each block overlapping the
+  selected record. `list` and `info` read metadata only, so run `test` to verify the whole archive.
+- Exit code 1 reports runtime or data errors, including corruption, I/O errors, and missing records.
+  Exit code 2 is a usage error. File outputs use a temporary file in the destination directory and
+  an atomic rename, so a failed file output leaves no partial file. `decompress --stdout` writes
+  only after verification, and `extract --stdout` writes only after the full record is read.
+- Archive bytes are deterministic. The same input and options produce identical archive bytes.
+- Checksums are unkeyed. They detect accidental corruption, not tampering by someone who can
+  rewrite the archive and recompute them. Archives are not encrypted, so anyone with the file can
+  read its contents. Sign or hash the archive file with a separate trusted mechanism when you need
+  authenticity.
+- The `helixpack` CLI makes no network calls and collects no telemetry.
+- Only archive format v1.0 is accepted. Other format versions, unknown codec ids, and unknown
+  content kinds are rejected.
+
+## Resource limits
+
+- The block target is 8 MiB. FASTA blocks split between lines, FASTQ blocks split between records,
+  and generic input uses 8 MiB chunks. An oversized FASTA line or FASTQ record stays in a single
+  larger block.
+- File lengths, block counts, block offsets, block lengths, record offsets, and record lengths are
+  64-bit values. Record name length is a 32-bit value.
+- There is no configured input size cap. Valid inputs are bounded by the format fields, available
+  disk and memory, and platform limits.
+- Opening an archive loads the block table and record index into memory. Verification processes one
+  block at a time. Extraction loads the selected record into memory.
+
+## Release
+
+Current release: [v0.1.0 release](https://github.com/HEKPYTO/HELIXPACK/releases/tag/v0.1.0).
+Download archives and checksum files from that release. The release workflow runs on `v*` tags and
+manual dispatch.
+
+| Target | Archive | Checksum file |
+|---|---|---|
+| Linux x86-64 (`x86_64-unknown-linux-gnu`) | `helixpack-linux-x86_64.tar.gz` | `helixpack-linux-x86_64.tar.gz.sha256` |
+| macOS arm64 (`aarch64-apple-darwin`) | `helixpack-macos-arm64.tar.gz` | `helixpack-macos-arm64.tar.gz.sha256` |
+
+Each archive contains a `helixpack-<target>/` directory with the `helixpack` binary, `libhelixpack.a`,
+`helixpack.h`, `helixpack.1`, Bash, Zsh, and Fish completions, `README.md`, `LICENSE`, and
+`helixpack.spdx.json` (SPDX 2.3 JSON SBOM). The workflow runs `cargo deny check` before the build.
+It generates the SBOM with `cargo-sbom`, runs tests and the C ABI check, builds both targets, and
+writes matching `.sha256` files. Archives, checksum files, and the SBOM are uploaded as artifacts.
+No step signs or notarizes the binaries.
 
 ## C ABI
 
 [include/helixpack.h](include/helixpack.h) declares `helixpack_open`, `helixpack_list`,
-`helixpack_extract`, and `helixpack_close` for the static library. Run `./scripts/check-c-abi.sh` to
-build and smoke test the C interface against the golden archive.
+`helixpack_extract`, and `helixpack_close` for `libhelixpack.a`. `helixpack_open` validates archive
+metadata. `helixpack_list` visits each record. `helixpack_extract` extracts a record by zero-based
+ordinal into a caller buffer. `helixpack_close` releases the handle. See
+[include/README.md](include/README.md) for status codes, buffer rules, and callback behavior. Run
+`./scripts/check-c-abi.sh` to build the library and run the C smoke test.
 
 ## Dependencies
 
-- `blake3`: footer digest of the original stream.
-- `crc32c`: hardware-accelerated CRC32C for blocks and metadata.
+HelixPack depends on three crates at runtime:
+
+- `blake3`: BLAKE3 footer digest of the original stream.
+- `crc32c`: CRC32C for blocks and metadata.
 - `clap`: CLI argument parsing.
-- `serde_json` (dev): JSON output validation in CLI tests.
-- `tempfile` (dev): isolated test directories.
+
+Tests use `serde_json` to validate JSON output and `tempfile` to create isolated test directories.
 
 ## Development
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 cargo deny check
 ./scripts/fetch-ecoli.sh
 ./scripts/fetch-fastq.sh
@@ -119,11 +207,23 @@ cargo deny check
 ./scripts/check-c-abi.sh
 ```
 
-## Packaging
+`cargo test` covers the container, codecs, golden vectors, byte-flip and truncation cases,
+determinism checks, and record extraction. The fetch scripts download the pinned E. coli FASTA
+and DRR185769_1 FASTQ and verify their SHA-256. `check-bench.sh` fails when helixpack archive size
+regresses by more than 5 percent against the committed baseline, and for E. coli it also fails when
+the archive exceeds GenZ or zstd size. `bench.sh` regenerates `benches/baseline.json` from the pinned
+datasets and the pinned GenZ commit. CI runs format, clippy with warnings denied, tests, `cargo deny
+check`, the C ABI check, the roundtrip corpus, the determinism check, and `check-bench.sh` on Ubuntu.
+A scheduled workflow runs each fuzz target for 300 seconds.
 
-Release v0.1.0 includes Linux x86-64 and macOS arm64 archives with the binary, static library,
-C header, manual page, shell completions, `README.md`, `LICENSE`, and SPDX SBOM. Each archive has a
-matching `.sha256` checksum file.
+## Compatibility and versioning
+
+Releases follow Semantic Versioning 2.0.0. The archive header stores major and minor format version
+1.0.
+
+Build requires Rust 1.88 or newer with Cargo. The release workflow builds Linux x86-64 and macOS
+arm64. Other targets are not built by the release workflow. HelixPack is CPU only. Upgrade by
+replacing the binary. HelixPack stores no configuration or state directory.
 
 ## Documentation
 
@@ -132,32 +232,22 @@ matching `.sha256` checksum file.
 | [`src/README.md`](src/README.md) | Source module map |
 | [`tests/README.md`](tests/README.md) | Test layout and golden vectors |
 | [`scripts/README.md`](scripts/README.md) | Corpus, determinism, benchmark, fuzz, and C ABI scripts |
-| [`benches/README.md`](benches/README.md) | Committed FASTA and FASTQ benchmark baseline and commands |
-| [`include/README.md`](include/README.md) | C ABI functions and status codes |
+| [`benches/README.md`](benches/README.md) | Benchmark baseline, commands, and regression policy |
+| [`include/README.md`](include/README.md) | C ABI functions, status codes, and buffer rules |
 | [`man/README.md`](man/README.md) | Manual page source and installation path |
 | [`completions/README.md`](completions/README.md) | Bash, Zsh, and Fish completion files |
 | [`fuzz/README.md`](fuzz/README.md) | Fuzz targets and local runner |
 
-## Support and compatibility
+## Support and security
 
-- Build requires Rust 1.88 or newer with Cargo.
-- Release workflows build and test Linux x86-64 and macOS arm64 targets. Other targets are not built by the release workflow.
-- No Python or JavaScript runtime is required.
+Report bugs in the [repository issue tracker](https://github.com/HEKPYTO/HELIXPACK/issues). Include
+the HelixPack version from `helixpack --version`, operating system, and a minimal input or archive
+that reproduces the problem.
 
-## Versioning and upgrading
-
-HelixPack releases follow Semantic Versioning 2.0.0. The archive header carries its own major and minor format version; format v1 is version 1.0.
-
-Upgrade by replacing the binary. HelixPack stores no configuration or state directory.
-
-## Reporting bugs and privacy
-
-Report bugs in the repository issue tracker. Include the HelixPack version, operating system, and a minimal input or archive that reproduces the problem.
-
-### Telemetry
-
-HelixPack collects no telemetry, no analytics, and no crash reports. The CLI makes no network calls.
+Report security issues privately through
+[GitHub private vulnerability reporting](https://github.com/HEKPYTO/HELIXPACK/security/advisories/new).
+Do not include vulnerability details in a public issue.
 
 ## License
 
-Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).

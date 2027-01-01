@@ -28,12 +28,17 @@ cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" > /dev/nu
 helix_bin="${HELIXPACK_BIN:-$repo_root/target/release/helixpack}"
 
 genz_work="${GENZ_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/helixpack-genz-reference}"
-if [ ! -x "$genz_work/genz" ]; then
+genz_commit="6247e3913b5ef039438caa7bf05ebfb1e073ac26"
+if [ ! -x "$genz_work/genz" ] || [ "$(cat "$genz_work/commit" 2>/dev/null || true)" != "$genz_commit" ]; then
   github_dir="$(dirname "$genz_work")/genz-github"
-  git clone --depth 1 https://github.com/koesterlab/genz.git "$github_dir"
+  if [ ! -d "$github_dir/.git" ]; then
+    git clone https://github.com/ALSER-Lab/GenZ.git "$github_dir"
+  fi
+  git -C "$github_dir" checkout "$genz_commit"
   make -C "$github_dir" -s
   mkdir -p "$genz_work"
   cp "$github_dir/genz" "$genz_work/genz"
+  printf '%s\n' "$genz_commit" > "$genz_work/commit"
 fi
 genz_bin="$genz_work/genz"
 

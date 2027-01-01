@@ -89,11 +89,22 @@ cargo deny check
 ./scripts/check-c-abi.sh
 ```
 
+## CI and release
+
+CI runs formatting, Clippy with warnings denied, tests on stable and Rust 1.88.0, dependency checks,
+C ABI tests, corpus roundtrip, determinism, and benchmark baseline checks. The fuzz workflow runs
+each fuzz target for 300 seconds daily or on manual dispatch.
+
+Release tags `v*` must match the Cargo package version. The release workflow runs dependency checks,
+generates an SPDX SBOM, runs 60 seconds of fuzzing per target, tests and builds Linux x86-64 and
+macOS arm64 archives, and uploads archives, checksums, and the SBOM to the GitHub release. Archives
+include the binary, static C ABI library, header, `C-ABI.md`, man page, completions, SBOM, README,
+and LICENSE. No step signs or notarizes binaries.
+
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [.github/README.md](.github/README.md) | CI, fuzz, and release workflows |
 | [benches/README.md](benches/README.md) | Benchmark tables, methods, and baseline checks |
 | [src/README.md](src/README.md) | Source layout, dependencies, and module map |
 | [src/archive/README.md](src/archive/README.md) | Archive scope, integrity, limits, and versioning |

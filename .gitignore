@@ -16,7 +16,6 @@
 !benches/
 !benches/**
 !.github/
-!.github/README.md
 !.github/workflows/
 !.github/workflows/**
 !.github/dependabot.yml

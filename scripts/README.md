@@ -20,8 +20,8 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
   and writes `OUTPUT_TAR_GZ.sha256` with `sha256sum` or `shasum -a 256`.
 - `check-reproducibility.sh [TARGET]`: builds the release binary and static library twice in
   separate temporary target directories with normalized environment and flags (`LC_ALL=C`,
-  `TZ=UTC`, `SOURCE_DATE_EPOCH=0`, `CARGO_INCREMENTAL=0`, and `RUSTFLAGS` with debug info disabled,
-  repository paths remapped, and macOS linker UUID generation disabled). It stages both builds
+  `TZ=UTC`, `SOURCE_DATE_EPOCH=0`, `CARGO_INCREMENTAL=0`, and `RUSTFLAGS` with debug info disabled
+  and repository paths remapped). It stages both builds
   with the same SBOM from `sbom/helixpack.spdx.json`, `HELIXPACK_SBOM`, or `cargo sbom` when
   available, packages both with `package-release.sh`, and fails when the archives differ.
 - `verify-release.sh ARCHIVE...`: validates checksums against each archive `.sha256` sidecar when
@@ -34,8 +34,7 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
 - `roundtrip-corpus.sh`: compresses, verifies, decompresses, and byte-compares a synthetic FASTA file,
   a synthetic FASTQ file, a 256-byte binary file, and the pinned E. coli and FASTQ files when
   present. It also checks archive determinism, a byte-flip corruption case, a truncation case, and
-  that no partial output remains after a failed decompress. It uses shell tools available on both
-  Linux and macOS.
+  that no partial output remains after a failed decompress.
 - `check-determinism.sh`: builds a FASTA input larger than the 8 MiB block target, compresses it with
   `--threads` set to 1, 4, and 8, compares the archive bytes, then verifies and roundtrips the
   result.
@@ -74,9 +73,7 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
 | Platform | Target triple | Runner | Release archive |
 |---|---|---|---|
 | Linux x86-64 glibc | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `helixpack-linux-x86_64.tar.gz` |
-| Linux aarch64 glibc | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `helixpack-linux-aarch64.tar.gz` |
-| macOS arm64 | `aarch64-apple-darwin` | `macos-latest` | `helixpack-macos-arm64.tar.gz` |
-| macOS x86-64 | `x86_64-apple-darwin` | `macos-15-intel` | `helixpack-macos-x86_64.tar.gz` |
+| Linux arm64 glibc | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `helixpack-linux-aarch64.tar.gz` |
 
 ## Continuous integration
 
@@ -86,7 +83,7 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
   `cargo test --locked`. Clippy warnings are denied.
 - `msrv` runs `cargo test --locked` with Rust 1.88.0.
 - `deny` runs `cargo deny check`.
-- `test` runs a native matrix across all four supported targets on their runners. Each entry checks
+- `test` runs a native matrix across both supported Linux targets on their runners. Each entry checks
   that the runner host triple matches the matrix target, then runs `cargo test --locked`,
   `cargo build --locked`, `./scripts/check-c-abi.sh`, `./scripts/fetch-ecoli.sh`,
   `./scripts/fetch-fastq.sh`, `./scripts/roundtrip-corpus.sh`, and
@@ -109,25 +106,25 @@ The workflow runs these jobs:
 - `deny` runs `cargo deny check`.
 - `sbom` uses cargo-sbom 0.10.0 to generate `helixpack.spdx.json` in SPDX 2.3 JSON format.
 - `fuzz` runs `FUZZ_SECONDS=300 ./scripts/check-fuzz.sh`, which runs each fuzz target for 300 seconds.
-- `reproducibility` runs across all four supported targets on their native runners. It downloads
+- `reproducibility` runs across both supported Linux targets on their native runners. It downloads
   the SBOM artifact and runs `./scripts/check-reproducibility.sh` for the runner target, which
   builds twice in separate target directories with normalized environment and flags, packages both
   with `./scripts/package-release.sh`, and compares the archive bytes.
-- `build` runs across all four supported targets on their native runners. Each target checks that
+- `build` runs across both supported Linux targets on their native runners. Each target checks that
   the runner host triple matches the matrix target, then runs `cargo test --locked`,
   `cargo build --locked`, and `./scripts/check-c-abi.sh` under normal flags, fetches both pinned
   datasets, and runs `./scripts/roundtrip-corpus.sh` and `./scripts/check-determinism.sh`. The
   release build then uses the same normalized environment and flags as
   `./scripts/check-reproducibility.sh` (`TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
-  `CARGO_INCREMENTAL=0`, `COPYFILE_DISABLE=1`, and `RUSTFLAGS` with debug info disabled,
-  repository paths remapped, and macOS linker UUID generation disabled), stages the release,
+  `CARGO_INCREMENTAL=0`, `COPYFILE_DISABLE=1`, and `RUSTFLAGS` with debug info disabled and
+  repository paths remapped), stages the release,
   packages it with `./scripts/package-release.sh`, and verifies it with
   `./scripts/verify-release.sh`.
 - `attest` downloads the build artifacts and SBOM, combines the per-archive checksum files into a
   sorted `SHA256SUMS`, verifies local checksums, and creates signed provenance attestations with
-  `actions/attest@v4` for all four archives, all four `.sha256` files, `SHA256SUMS`, and
+  `actions/attest@v4` for both archives, both `.sha256` files, `SHA256SUMS`, and
   `helixpack.spdx.json` using `contents: read`, `id-token: write`, and `attestations: write`
-  permissions. It uploads those ten files as the `release-assets` artifact.
+  permissions. It uploads those six files as the `release-assets` artifact.
 
 Each target archive is named `helixpack-<platform>.tar.gz` and contains a
 `helixpack-<target>/` directory with:
@@ -151,7 +148,7 @@ no partial output and preserve an existing destination file.
 
 On tag pushes, the `publish` job downloads the `release-assets` artifact, verifies local checksums
 and archives, creates the release only if it is absent with
-`--title "HelixPack $GITHUB_REF_NAME" --generate-notes`, and uploads the four archives, their
+`--title "HelixPack $GITHUB_REF_NAME" --generate-notes`, and uploads both archives, their
 `.sha256` files, `SHA256SUMS`, and `helixpack.spdx.json`. It then checks the release asset list,
 downloads the release assets, verifies
 the downloaded combined and per-archive checksums, runs `./scripts/verify-release.sh`, and verifies

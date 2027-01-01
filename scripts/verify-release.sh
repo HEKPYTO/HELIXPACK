@@ -26,8 +26,6 @@ sha256_of() {
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) host_archive="helixpack-linux-x86_64.tar.gz" ;;
   Linux-aarch64|Linux-arm64) host_archive="helixpack-linux-aarch64.tar.gz" ;;
-  Darwin-arm64) host_archive="helixpack-macos-arm64.tar.gz" ;;
-  Darwin-x86_64) host_archive="helixpack-macos-x86_64.tar.gz" ;;
   *) host_archive="" ;;
 esac
 
@@ -141,8 +139,6 @@ verify_archive() {
   case "$archive_name" in
     helixpack-linux-x86_64.tar.gz) expected_root="helixpack-x86_64-unknown-linux-gnu" ;;
     helixpack-linux-aarch64.tar.gz) expected_root="helixpack-aarch64-unknown-linux-gnu" ;;
-    helixpack-macos-arm64.tar.gz) expected_root="helixpack-aarch64-apple-darwin" ;;
-    helixpack-macos-x86_64.tar.gz) expected_root="helixpack-x86_64-apple-darwin" ;;
     *) expected_root="" ;;
   esac
   if [ -n "$expected_root" ] && [ "$entries" != "$expected_root" ]; then

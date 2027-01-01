@@ -38,6 +38,6 @@ an existing regular destination file. Archives are never modified in place. Ther
 command; recovery means re-extracting or restoring from the original input or a verified copy. Only
 `compress` uses worker threads; decompression, verification, and extraction are sequential. The CLI
 accepts FASTA, FASTQ, and arbitrary byte streams only. FASTR and `.genz` archives are unsupported.
-Supported release platforms are Linux x86-64 glibc, Linux arm64 glibc, macOS arm64, and macOS x86-64;
-other targets are unsupported and not release-gated. No encryption, code signing, notarization, or
-incremental append is provided.
+Supported release platforms are Linux x86-64 glibc and Linux arm64 glibc; other targets are
+unsupported and not release-gated, and macOS, Windows, and musl artifacts are not provided. No
+encryption, code signing, notarization, or incremental append is provided.

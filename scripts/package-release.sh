@@ -39,7 +39,6 @@ export LC_ALL=C
 export TZ=UTC
 export COPYFILE_DISABLE=1
 
-os_name="$(uname -s)"
 tar_version="$(tar --version 2>/dev/null || true)"
 case "$tar_version" in
   *"GNU tar"*) tar_kind=gnu ;;
@@ -69,8 +68,6 @@ create_archive() {
     cd "$parent"
     if [ "$tar_kind" = gnu ]; then
       tar --format=ustar --numeric-owner --owner=0 --group=0 --no-recursion -cf "$tar_path" -T "$list"
-    elif [ "$os_name" = Darwin ]; then
-      tar --format ustar --numeric-owner --uid 0 --gid 0 --no-mac-metadata --no-recursion -cf "$tar_path" -T "$list"
     else
       tar --format ustar --numeric-owner --uid 0 --gid 0 --no-recursion -cf "$tar_path" -T "$list"
     fi

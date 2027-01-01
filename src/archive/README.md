@@ -92,5 +92,5 @@ and rename to prevent partial output on failure.
 Releases follow Semantic Versioning 2.0.0. The archive header stores major and minor format version
 1.0. Format v1.0 is frozen from v0.1.x; 0.2.0 accepts and writes the same format. Upgrade by
 replacing the binary. HelixPack stores no configuration or state directory. Prebuilt 0.2.0 artifacts
-cover Linux x86-64 glibc, Linux arm64 glibc, macOS arm64, and macOS x86-64 only; other targets are
-unsupported and not release-gated, and Windows and musl artifacts are not provided.
+cover Linux x86-64 glibc and Linux arm64 glibc only; other targets are unsupported and not
+release-gated, and macOS, Windows, and musl artifacts are not provided.

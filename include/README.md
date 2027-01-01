@@ -48,9 +48,9 @@ caught at the FFI boundary and reported as `HELIXPACK_ERR_CORRUPT`.
 
 ## Supported platforms and limits
 
-The C ABI is tested on every supported platform: Linux x86-64 glibc, Linux arm64 glibc, macOS arm64,
-and macOS x86-64. Other targets are unsupported and not release-gated; Windows and musl artifacts
-are not provided. Calls are sequential per handle and serialize archive access with the handle mutex.
+The C ABI is tested on every supported platform: Linux x86-64 glibc and Linux arm64 glibc. Other
+targets are unsupported and not release-gated; macOS, Windows, and musl artifacts are not provided.
+Calls are sequential per handle and serialize archive access with the handle mutex.
 Modeled FFI invariants for pointer checks, status codes, and handle lifetime are formally verified.
 Arbitrary callback code supplied by callers relies on tests and caller contracts, not formal
 verification. No encryption, code signing, notarization, or repair operation exists. No external

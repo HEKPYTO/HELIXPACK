@@ -18,9 +18,6 @@ export CARGO_INCREMENTAL=0
 export COPYFILE_DISABLE=1
 unset CFLAGS CXXFLAGS LDFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_TARGET_DIR
 rustflags="-C debuginfo=0 --remap-path-prefix=$repo_root=/helixpack"
-case "$target" in
-  *-apple-darwin) rustflags="$rustflags -C link-arg=-Wl,-no_uuid" ;;
-esac
 export RUSTFLAGS="$rustflags"
 
 sbom="${HELIXPACK_SBOM:-}"

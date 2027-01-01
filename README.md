@@ -23,9 +23,9 @@ code.
 HelixPack 0.2.0 is production-ready for the supported platforms and features in this README. It does
 not claim support beyond them.
 
-- Supported prebuilt platforms are Linux x86-64 glibc, Linux arm64 glibc, macOS arm64, and macOS
-  x86-64. Other targets are unsupported and not release-gated. Windows and musl release artifacts are
-  not provided. Rust 1.88 or newer is required; release builds pin Rust 1.88.0.
+- Supported prebuilt platforms are Linux x86-64 glibc and Linux arm64 glibc. Other targets, including
+  macOS and Windows, are unsupported and not release-gated, and no release artifacts are provided
+  for them. Rust 1.88 or newer is required; release builds pin Rust 1.88.0.
 - `-t` and `--threads` apply to compression only and accept 1 to 256 threads (default 1). Archive
   output is byte-identical for every accepted thread count. Decompression, verification, and
   extraction are sequential. Blocks target 8 MiB, so E. coli K-12 MG1655 fits in one block and extra
@@ -82,8 +82,7 @@ cmp genome.fa genome.fa.out
 
 Prebuilt archives are on the
 [v0.2.0 release](https://github.com/HEKPYTO/HELIXPACK/releases/tag/v0.2.0):
-`helixpack-linux-x86_64.tar.gz`, `helixpack-linux-aarch64.tar.gz`,
-`helixpack-macos-arm64.tar.gz`, and `helixpack-macos-x86_64.tar.gz`. Each archive has a `.sha256`
+`helixpack-linux-x86_64.tar.gz` and `helixpack-linux-aarch64.tar.gz`. Each archive has a `.sha256`
 checksum file; the release also publishes `SHA256SUMS` and `helixpack.spdx.json`. Verify a download
 with `sha256sum -c <archive>.sha256` or `shasum -a 256 -c <archive>.sha256`.
 
@@ -140,15 +139,15 @@ recovery behavior.
 ## CI and release
 
 CI runs formatting, Clippy with warnings denied, tests on stable and Rust 1.88.0, and dependency
-checks. A four-platform native matrix covers Linux x86-64, Linux arm64, macOS arm64, and macOS x86-64.
+checks. A two-platform Linux matrix covers Linux x86-64 and Linux arm64.
 Each entry runs tests, C ABI checks, corpus roundtrip, determinism checks, and a release-binary
 smoke test. The Linux x86-64 entry also runs the benchmark baseline check. The fuzz workflow runs all
 five targets for 300 seconds each daily or on manual dispatch.
 
 Release tags `v*` must match the Cargo package version. The release workflow pins Rust 1.88.0, runs
 dependency checks, generates an SPDX 2.3 JSON SBOM, runs 300 seconds of fuzzing per target, checks
-reproducible packaging on all four platforms, and builds archives for Linux x86-64, Linux arm64,
-macOS arm64, and macOS x86-64. Each archive includes the binary, static C ABI library, header,
+reproducible packaging on both Linux platforms, and builds archives for Linux x86-64 and Linux arm64.
+Each archive includes the binary, static C ABI library, header,
 `C-ABI.md`, man page, completions, SBOM, README, and LICENSE. The workflow publishes per-archive
 `.sha256` files, a sorted `SHA256SUMS` file, the SBOM, and GitHub provenance attestations for every
 asset. Packaging normalizes timestamps, ownership, and permissions and compares two builds for
@@ -176,8 +175,8 @@ byte-identical archives. No release step performs code signing or notarization.
 
 Report bugs in the [repository issue tracker](https://github.com/HEKPYTO/HELIXPACK/issues). Include
 the HelixPack version from `helixpack --version`, operating system and architecture, and a minimal
-input or archive that reproduces the problem. Supported platforms are Linux x86-64 glibc, Linux arm64
-glibc, macOS arm64, and macOS x86-64; other targets are unsupported.
+input or archive that reproduces the problem. Supported platforms are Linux x86-64 glibc and Linux
+arm64 glibc; other targets are unsupported and not release-gated.
 
 Report security issues privately through
 [GitHub private vulnerability reporting](https://github.com/HEKPYTO/HELIXPACK/security/advisories/new).

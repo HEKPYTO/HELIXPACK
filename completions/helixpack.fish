@@ -5,7 +5,7 @@ complete -c helixpack -f -n '__fish_use_subcommand' -a info -d 'Print archive me
 complete -c helixpack -f -n '__fish_use_subcommand' -a list -d 'List records'
 complete -c helixpack -f -n '__fish_use_subcommand' -a extract -d 'Extract one record'
 
-complete -c helixpack -f -n '__fish_seen_subcommand_from compress' -s t -l threads -r -d 'Worker threads'
+complete -c helixpack -f -n '__fish_seen_subcommand_from compress' -s t -l threads -r -d 'Thread count (currently one thread)'
 complete -c helixpack -f -n '__fish_seen_subcommand_from compress' -s o -l output -r -F -d 'Output file'
 
 complete -c helixpack -f -n '__fish_seen_subcommand_from decompress' -s o -l output -r -F -d 'Output file'

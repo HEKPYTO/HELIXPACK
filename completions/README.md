@@ -9,4 +9,5 @@ Shell completion files for the command-line interface:
 | `helixpack.fish` | Fish | `~/.config/fish/completions/helixpack.fish` |
 
 All three complete the six commands and their options, including `extract` selectors and output
-flags.
+flags. The `compress` completion includes `-t` and `--threads`. The current release accepts them but
+compresses on one thread.

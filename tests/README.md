@@ -2,7 +2,7 @@
 
 - [golden.rs](golden.rs) pins the synthetic IUPAC FASTA golden vector, its record index, committed
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
-  thread-count determinism, and multi-block FASTA splitting.
+  determinism across `threads` option values, and multi-block FASTA splitting.
 - [cli.rs](cli.rs) exercises compress, decompress, test, list, info, and extract through the binary,
   including atomic output behavior, every corrupt byte, block-boundary truncation, broken-pipe
   handling, and usage versus I/O exit codes.

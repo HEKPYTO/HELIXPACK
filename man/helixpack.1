@@ -19,11 +19,10 @@ stream.
 .I IN
 Create an archive from
 .IR IN .
-Use
 .B \-t
-to set worker threads and
+is accepted for compatibility; this release compresses on one thread.
 .B \-o
-to write to a file instead of standard output.
+writes to a file instead of standard output.
 .TP
 .B decompress
 .RB [ \-o " OUT" ]
@@ -57,7 +56,8 @@ and writes nothing on error when using
 .SH OPTIONS
 .TP
 .BR \-t ", " \-\-threads " N"
-Number of worker threads for compression (default 1).
+Thread count option. Accepted for compatibility; this release compresses on one thread
+(default 1).
 .TP
 .BR \-o ", " \-\-output " OUT"
 Write output to
@@ -90,7 +90,8 @@ Print version.
 Success.
 .TP
 .B 1
-Archive corruption or I/O error.
+Runtime or data error, including archive corruption, I/O errors, and a missing
+record.
 .TP
 .B 2
 Usage error.

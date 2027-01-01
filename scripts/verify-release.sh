@@ -152,7 +152,7 @@ verify_archive() {
       return 1
       ;;
   esac
-  for required_file in helixpack libhelixpack.a README.md LICENSE helixpack.h C-ABI.md helixpack.1 helixpack.bash _helixpack helixpack.fish helixpack.spdx.json; do
+  for required_file in helixpack libhelixpack.a README.md LICENSE THIRD_PARTY_NOTICES helixpack.h C-ABI.md helixpack.1 helixpack.bash _helixpack helixpack.fish helixpack.spdx.json; do
     if [ ! -f "$root/$required_file" ] || [ ! -s "$root/$required_file" ]; then
       echo "verify-release: missing $required_file in $archive_name" >&2
       return 1
@@ -164,7 +164,7 @@ verify_archive() {
   fi
   local actual_files expected_files
   actual_files="$(cd "$root" && ls -A | LC_ALL=C sort)"
-  expected_files="$(printf '%s\n' C-ABI.md LICENSE README.md _helixpack helixpack helixpack.1 helixpack.bash helixpack.fish helixpack.h helixpack.spdx.json libhelixpack.a | LC_ALL=C sort)"
+  expected_files="$(printf '%s\n' C-ABI.md LICENSE README.md THIRD_PARTY_NOTICES _helixpack helixpack helixpack.1 helixpack.bash helixpack.fish helixpack.h helixpack.spdx.json libhelixpack.a | LC_ALL=C sort)"
   if [ "$actual_files" != "$expected_files" ]; then
     echo "verify-release: unexpected layout in $archive_name" >&2
     return 1

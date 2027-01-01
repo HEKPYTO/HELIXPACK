@@ -22,7 +22,7 @@ jobs:
           restore-keys: fuzz-corpus-
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: FUZZ_SECONDS=300 ./scripts/check-fuzz.sh
-      - if: failure()
+      - if: always()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts

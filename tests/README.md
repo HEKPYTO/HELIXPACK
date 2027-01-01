@@ -4,6 +4,9 @@
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
   thread count validation, multi-block determinism for generic and FASTA inputs across thread
   counts, and multi-block FASTA splitting.
+- [cross_platform.rs](cross_platform.rs) pins golden BLAKE3 hashes for multi-block generic, FASTA,
+  and FASTQ archive bytes and verifies single-thread and four-thread output equality; both Linux CI
+  targets must pass the same constants.
 - [hardening.rs](hardening.rs) covers crafted huge record and block lengths, chunked streaming for
   repeated FASTA runs and FASTQ RLE quality, footer digest validation during decompression with repaired
   metadata CRC, and malformed payload rejection for embedded line breaks, non-final header literals, and

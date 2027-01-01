@@ -50,8 +50,16 @@ caught at the FFI boundary and reported as `HELIXPACK_ERR_CORRUPT`.
 
 The C ABI is tested on every supported platform: Linux x86-64 glibc and Linux arm64 glibc. Other
 targets are unsupported and not release-gated; macOS, Windows, and musl artifacts are not provided.
-Calls are sequential per handle and serialize archive access with the handle mutex.
-Modeled FFI invariants for pointer checks, status codes, and handle lifetime are formally verified.
-Arbitrary callback code supplied by callers relies on tests and caller contracts, not formal
-verification. No encryption, code signing, notarization, or repair operation exists. No external
+Calls are sequential per handle and serialize archive access with the handle mutex. `helixpack_open`
+enforces the same 64 MiB archive metadata cap as the library, and `helixpack_extract` materializes
+the selected record in memory. Allocation failures and malformed or oversized archives return status
+codes instead of aborting or leaving partial output.
+
+Formal modeling covers only pure FFI helper properties: mapping each error variant to a status code,
+null-argument checks on modeled boolean inputs, output-buffer planning for bounded required lengths,
+and mapping a nonzero callback result to `HELIXPACK_ERR_CALLBACK`. C ABI memory safety, raw pointer
+validity, path strings, OS file contents, output buffer copies, handle lifetime and memory
+management, mutex poisoning, unwind handling, callback iteration and record-view lifetime,
+reentrancy, and foreign callback behavior are not formally modeled; they rely on tests, fuzzing, and
+caller contracts. No encryption, code signing, notarization, or repair operation exists. No external
 security audit is claimed.

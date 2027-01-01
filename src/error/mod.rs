@@ -73,3 +73,49 @@ impl From<io::Error> for Error {
         Error::Io(err)
     }
 }
+
+pub(crate) fn allocation_error() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "memory allocation failed",
+    ))
+}
+
+pub(crate) fn try_reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    vec.try_reserve(additional).map_err(|_| allocation_error())
+}
+
+pub(crate) fn try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    vec.try_reserve_exact(additional)
+        .map_err(|_| allocation_error())
+}
+
+pub(crate) fn try_push<T>(vec: &mut Vec<T>, value: T) -> Result<(), Error> {
+    try_reserve(vec, 1)?;
+    vec.push(value);
+    Ok(())
+}
+
+pub(crate) fn try_push_byte(vec: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
+    try_push(vec, byte)
+}
+
+pub(crate) fn try_extend_from_slice(vec: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    try_reserve(vec, bytes.len())?;
+    vec.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub(crate) fn try_copy_slice(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    try_reserve_exact(&mut out, bytes.len())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+pub(crate) fn zeroed_vec(len: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    try_reserve_exact(&mut out, len)?;
+    out.resize(len, 0);
+    Ok(out)
+}

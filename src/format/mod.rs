@@ -1,4 +1,6 @@
-use crate::error::Error;
+use crate::error::{
+    Error, try_copy_slice, try_extend_from_slice, try_push_byte, try_reserve_exact,
+};
 
 pub const HEADER_MAGIC: [u8; 8] = *b"HLXPACK\0";
 pub const FOOTER_MAGIC: [u8; 8] = *b"HLXPEND\0";
@@ -185,10 +187,25 @@ pub fn decode_block_entry(bytes: [u8; BLOCK_ENTRY_LEN]) -> BlockEntry {
 pub fn encode_record_entry(record: &RecordMeta, out: &mut Vec<u8>) -> Result<(), Error> {
     let name_len = u32::try_from(record.name.len())
         .map_err(|_| Error::InvalidLayout("record name too long"))?;
-    out.extend_from_slice(&record.source_offset.to_le_bytes());
-    out.extend_from_slice(&record.source_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&record.name);
+    try_extend_from_slice(out, &record.source_offset.to_le_bytes())?;
+    try_extend_from_slice(out, &record.source_len.to_le_bytes())?;
+    try_extend_from_slice(out, &name_len.to_le_bytes())?;
+    try_extend_from_slice(out, &record.name)?;
+    Ok(())
+}
+
+pub(crate) fn try_encode_varint(mut value: u64, out: &mut Vec<u8>) -> Result<(), Error> {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        try_push_byte(out, byte)?;
+        if value == 0 {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -199,7 +216,8 @@ pub fn parse_record_index(
 ) -> Result<Vec<RecordMeta>, Error> {
     let count = usize::try_from(record_count)
         .map_err(|_| Error::InvalidLayout("record count too large"))?;
-    let mut records = Vec::with_capacity(count.min(section.len() / RECORD_PREFIX_LEN));
+    let mut records = Vec::new();
+    try_reserve_exact(&mut records, count.min(section.len() / RECORD_PREFIX_LEN))?;
     let mut cursor = 0usize;
     let mut previous_end = 0u64;
     for _ in 0..count {
@@ -209,9 +227,11 @@ pub fn parse_record_index(
         let source_offset = read_u64(section, cursor)?;
         let source_len = read_u64(section, cursor + 8)?;
         let name_len = read_u32(section, cursor + 16)?;
+        let name_len = usize::try_from(name_len)
+            .map_err(|_| Error::InvalidLayout("record name overflows index"))?;
         cursor += RECORD_PREFIX_LEN;
         let name_end = cursor
-            .checked_add(name_len as usize)
+            .checked_add(name_len)
             .ok_or(Error::InvalidLayout("record name overflows index"))?;
         if name_end > section.len() {
             return Err(Error::InvalidLayout("record name extends past index"));
@@ -228,14 +248,17 @@ pub fn parse_record_index(
         if source_offset < previous_end {
             return Err(Error::InvalidLayout("records overlap or are unordered"));
         }
-        let name = section[cursor..name_end].to_vec();
+        let name = try_copy_slice(&section[cursor..name_end])?;
         cursor = name_end;
         previous_end = source_end;
-        records.push(RecordMeta {
-            source_offset,
-            source_len,
-            name,
-        });
+        crate::error::try_push(
+            &mut records,
+            RecordMeta {
+                source_offset,
+                source_len,
+                name,
+            },
+        )?;
     }
     if cursor != section.len() {
         return Err(Error::InvalidLayout("trailing bytes in record index"));

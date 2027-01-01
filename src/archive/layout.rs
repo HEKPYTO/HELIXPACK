@@ -1,10 +1,12 @@
 use crate::codec;
-use crate::error::Error;
+use crate::error::{Error, try_push, try_reserve_exact};
 use crate::format::{
     BLOCK_ENTRY_LEN, BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header,
     MIN_ARCHIVE_LEN, RecordMeta, decode_block_entry, decode_footer, parse_header,
     parse_record_index,
 };
+
+pub const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArchiveSections {
@@ -60,6 +62,12 @@ pub(crate) fn archive_sections(footer: &Footer, file_len: u64) -> Result<Archive
         usize::try_from(table_len).map_err(|_| Error::InvalidLayout("block table too large"))?;
     let index_len =
         usize::try_from(index_len).map_err(|_| Error::InvalidLayout("record index too large"))?;
+    let metadata_len = table_len
+        .checked_add(index_len)
+        .ok_or(Error::InvalidLayout("metadata exceeds resource limit"))?;
+    if metadata_len > MAX_METADATA_BYTES {
+        return Err(Error::InvalidLayout("metadata exceeds resource limit"));
+    }
     Ok(ArchiveSections {
         footer_offset,
         table_len,
@@ -90,8 +98,11 @@ pub(crate) fn validate_decoded_archive_metadata(
     if table_bytes.len() != sections.table_len || index_bytes.len() != sections.index_len {
         return Err(Error::InvalidLayout("metadata section length mismatch"));
     }
-    let mut entries = Vec::with_capacity(sections.table_len / BLOCK_ENTRY_LEN);
-    let mut data_offsets = Vec::with_capacity(sections.table_len / BLOCK_ENTRY_LEN);
+    let capacity = sections.table_len / BLOCK_ENTRY_LEN;
+    let mut entries = Vec::new();
+    let mut data_offsets = Vec::new();
+    try_reserve_exact(&mut entries, capacity)?;
+    try_reserve_exact(&mut data_offsets, capacity)?;
     let mut expected_source = 0u64;
     let mut expected_data = HEADER_LEN as u64;
     let (chunks, remainder) = table_bytes.as_chunks::<BLOCK_ENTRY_LEN>();
@@ -112,14 +123,14 @@ pub(crate) fn validate_decoded_archive_metadata(
             ));
         }
         codec::validate_codec_id(entry.codec_id, header.content_kind)?;
-        data_offsets.push(expected_data);
+        try_push(&mut data_offsets, expected_data)?;
         expected_data = expected_data
             .checked_add(entry.stored_len)
             .ok_or(Error::InvalidLayout("block data offset overflow"))?;
         expected_source = expected_source
             .checked_add(entry.raw_len)
             .ok_or(Error::InvalidLayout("source offset overflow"))?;
-        entries.push(entry);
+        try_push(&mut entries, entry)?;
     }
     if expected_data != footer.block_table_offset {
         return Err(Error::InvalidLayout(

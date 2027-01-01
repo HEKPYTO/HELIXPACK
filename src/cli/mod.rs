@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ enum Command {
     },
     Extract {
         #[arg(long, conflicts_with = "ordinal", required_unless_present = "ordinal")]
-        record: Option<String>,
+        record: Option<OsString>,
         #[arg(long, conflicts_with = "record", required_unless_present = "record")]
         ordinal: Option<u64>,
         #[arg(long, conflicts_with = "output")]
@@ -199,16 +199,20 @@ fn list_records(input: PathBuf) -> Result<(), Error> {
 }
 
 fn extract_record(
-    record: Option<String>,
+    record: Option<OsString>,
     ordinal: Option<u64>,
     stdout: bool,
     output: Option<PathBuf>,
     input: PathBuf,
 ) -> Result<(), Error> {
     let destination = extract_destination(stdout, output.as_deref())?;
+    let record = match record.as_deref() {
+        Some(name) => Some(record_name_bytes(name)?),
+        None => None,
+    };
     let mut archive = Archive::open(&input)?;
-    let bytes = match extract_target(record.as_deref(), ordinal)? {
-        ExtractTarget::Name(name) => archive.read_record(Selector::Name(name.as_bytes()))?,
+    let bytes = match extract_target(record, ordinal)? {
+        ExtractTarget::Name(name) => archive.read_record(Selector::Name(name))?,
         ExtractTarget::Ordinal(ordinal) => archive.read_record(Selector::Ordinal(ordinal))?,
     };
     match destination {
@@ -226,6 +230,19 @@ fn extract_record(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn record_name_bytes(record: &OsStr) -> Result<&[u8], Error> {
+    Ok(std::os::unix::ffi::OsStrExt::as_bytes(record))
+}
+
+#[cfg(not(unix))]
+fn record_name_bytes(record: &OsStr) -> Result<&[u8], Error> {
+    record
+        .to_str()
+        .map(str::as_bytes)
+        .ok_or_else(|| Error::Usage("record name must be valid UTF-8".into()))
 }
 
 fn info_archive(input: PathBuf, json: bool) -> Result<(), Error> {

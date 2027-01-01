@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::archive::reader::Archive;
 use crate::codec;
-use crate::error::Error;
+use crate::error::{
+    Error, allocation_error, try_extend_from_slice, try_push, try_push_byte, try_reserve_exact,
+};
 use crate::format::{
     BLOCK_ENTRY_LEN, BLOCK_TARGET, BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header,
     RecordMeta, encode_block_entry, encode_footer, encode_header, encode_record_entry,
@@ -12,6 +14,8 @@ use crate::format::{
 };
 
 pub const MAX_THREADS: usize = 256;
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FASTQ_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 const THREADS_RANGE_MESSAGE: &str = "threads must be between 1 and 256";
 const _: () = assert!(MAX_THREADS == 256);
@@ -63,7 +67,7 @@ impl Archive {
         let header_bytes = encode_header(Header { content_kind });
         output.write_all(&header_bytes)?;
 
-        let mut writer = BlockWriter::new(&mut output, options.threads);
+        let mut writer = BlockWriter::new(&mut output, options.threads)?;
         let mut records = Vec::new();
         let total_raw = match content_kind {
             ContentKind::Generic => {
@@ -93,9 +97,14 @@ impl Archive {
         let block_table_offset = (HEADER_LEN as u64)
             .checked_add(total_stored)
             .ok_or(Error::InvalidLayout("block table offset overflow"))?;
-        let mut table_bytes = Vec::with_capacity(entries.len().saturating_mul(BLOCK_ENTRY_LEN));
+        let table_capacity = entries
+            .len()
+            .checked_mul(BLOCK_ENTRY_LEN)
+            .ok_or_else(allocation_error)?;
+        let mut table_bytes = Vec::new();
+        try_reserve_exact(&mut table_bytes, table_capacity)?;
         for entry in &entries {
-            table_bytes.extend_from_slice(&encode_block_entry(entry));
+            try_extend_from_slice(&mut table_bytes, &encode_block_entry(entry))?;
         }
         output.write_all(&table_bytes)?;
 
@@ -176,16 +185,18 @@ struct BlockWriter<'a, W: Write> {
 }
 
 impl<'a, W: Write> BlockWriter<'a, W> {
-    fn new(output: &'a mut W, threads: usize) -> Self {
-        BlockWriter {
+    fn new(output: &'a mut W, threads: usize) -> Result<Self, Error> {
+        let mut pending = Vec::new();
+        try_reserve_exact(&mut pending, threads)?;
+        Ok(BlockWriter {
             output,
             threads,
-            pending: Vec::with_capacity(threads),
+            pending,
             pending_bytes: 0,
             entries: Vec::new(),
             hasher: blake3::Hasher::new(),
             total_stored: 0,
-        }
+        })
     }
 
     fn write_block(
@@ -200,11 +211,14 @@ impl<'a, W: Write> BlockWriter<'a, W> {
         }
         let raw = std::mem::take(raw);
         let raw_len = raw.len();
-        self.pending.push(PendingBlock {
-            kind,
-            raw,
-            source_offset,
-        });
+        try_push(
+            &mut self.pending,
+            PendingBlock {
+                kind,
+                raw,
+                source_offset,
+            },
+        )?;
         self.pending_bytes = self.pending_bytes.saturating_add(raw_len);
         if self.pending.len() >= self.threads || self.pending_bytes >= MAX_PENDING_BYTES {
             self.flush()?;
@@ -218,7 +232,7 @@ impl<'a, W: Write> BlockWriter<'a, W> {
         raw: &[u8],
         source_offset: u64,
     ) -> Result<(), Error> {
-        let (codec_id, stored) = codec::encode_block(kind, raw);
+        let (codec_id, stored) = codec::try_encode_block(kind, raw)?;
         let raw_len = raw.len() as u64;
         let stored_len = stored.len() as u64;
         let entry = BlockEntry {
@@ -233,7 +247,7 @@ impl<'a, W: Write> BlockWriter<'a, W> {
             .total_stored
             .checked_add(stored_len)
             .ok_or(Error::InvalidLayout("stored length overflow"))?;
-        self.entries.push(entry);
+        try_push(&mut self.entries, entry)?;
         Ok(())
     }
 
@@ -258,7 +272,7 @@ impl<'a, W: Write> BlockWriter<'a, W> {
             .total_stored
             .checked_add(stored_len)
             .ok_or(Error::InvalidLayout("stored length overflow"))?;
-        self.entries.push(entry);
+        try_push(&mut self.entries, entry)?;
         Ok(())
     }
 
@@ -274,7 +288,9 @@ impl<'a, W: Write> BlockWriter<'a, W> {
             let block = process_block(job)?;
             return self.write_encoded(block);
         }
-        let jobs = std::mem::replace(&mut self.pending, Vec::with_capacity(self.threads));
+        let mut replacement = Vec::new();
+        try_reserve_exact(&mut replacement, self.threads)?;
+        let jobs = std::mem::replace(&mut self.pending, replacement);
         let blocks = process_batch(jobs)?;
         for block in blocks {
             self.write_encoded(block)?;
@@ -294,7 +310,7 @@ fn process_block(job: PendingBlock) -> Result<EncodedBlock, Error> {
         source_offset,
     } = job;
     let raw_len = raw.len() as u64;
-    let (codec_id, stored) = codec::encode_block(kind, &raw);
+    let (codec_id, stored) = codec::try_encode_block(kind, &raw)?;
     let crc32c = crc32c::crc32c(&stored);
     let stored_len = stored.len() as u64;
     let stored = match stored {
@@ -314,14 +330,19 @@ fn process_block(job: PendingBlock) -> Result<EncodedBlock, Error> {
 fn process_batch(jobs: Vec<PendingBlock>) -> Result<Vec<EncodedBlock>, Error> {
     std::thread::scope(|scope| {
         let count = jobs.len();
-        let slots: Vec<Arc<Mutex<Option<PendingBlock>>>> = jobs
-            .into_iter()
-            .map(|job| Arc::new(Mutex::new(Some(job))))
-            .collect();
-        let mut handles = Vec::with_capacity(count);
+        let mut slots = Vec::new();
+        try_reserve_exact(&mut slots, count)?;
+        for job in jobs {
+            try_push(&mut slots, Arc::new(Mutex::new(Some(job))))?;
+        }
+        let mut handles = Vec::new();
+        try_reserve_exact(&mut handles, count)?;
         let mut fallback = Vec::new();
-        let mut results: Vec<Option<Result<EncodedBlock, Error>>> =
-            (0..count).map(|_| None).collect();
+        let mut results: Vec<Option<Result<EncodedBlock, Error>>> = Vec::new();
+        try_reserve_exact(&mut results, count)?;
+        for _ in 0..count {
+            try_push(&mut results, None)?;
+        }
         for (index, slot) in slots.iter().enumerate() {
             let worker_slot = Arc::clone(slot);
             let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -337,10 +358,10 @@ fn process_batch(jobs: Vec<PendingBlock>) -> Result<Vec<EncodedBlock>, Error> {
                 }
             });
             match spawned {
-                Ok(handle) => handles.push((index, handle)),
+                Ok(handle) => try_push(&mut handles, (index, handle))?,
                 Err(_) => match slot.lock() {
                     Ok(mut guard) => match guard.take() {
-                        Some(job) => fallback.push((index, job)),
+                        Some(job) => try_push(&mut fallback, (index, job))?,
                         None => {
                             results[index] = Some(Err(Error::Io(std::io::Error::other(
                                 "compression worker failed",
@@ -366,10 +387,11 @@ fn process_batch(jobs: Vec<PendingBlock>) -> Result<Vec<EncodedBlock>, Error> {
         for (index, job) in fallback {
             results[index] = Some(process_block(job));
         }
-        let mut blocks = Vec::with_capacity(count);
+        let mut blocks = Vec::new();
+        try_reserve_exact(&mut blocks, count)?;
         for result in results {
             match result {
-                Some(Ok(block)) => blocks.push(block),
+                Some(Ok(block)) => try_push(&mut blocks, block)?,
                 Some(Err(err)) => return Err(err),
                 None => {
                     return Err(Error::Io(std::io::Error::other(
@@ -399,7 +421,7 @@ fn write_generic<R: Read, W: Write>(
     writer: &mut BlockWriter<'_, W>,
 ) -> Result<u64, Error> {
     let mut block = Vec::new();
-    block.extend_from_slice(first);
+    try_extend_from_slice(&mut block, first)?;
     let mut total_raw = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -420,9 +442,10 @@ fn write_generic<R: Read, W: Write>(
         if n == 0 {
             break;
         }
-        block.extend_from_slice(&buf[..n]);
+        try_extend_from_slice(&mut block, &buf[..n])?;
         if block.len() >= 1024 * 1024 && block.capacity() < BLOCK_TARGET {
-            block.reserve_exact(BLOCK_TARGET - block.len());
+            let additional = BLOCK_TARGET - block.len();
+            try_reserve_exact(&mut block, additional)?;
         }
     }
     if !block.is_empty() {
@@ -445,15 +468,14 @@ fn write_fasta<R: Read, W: Write>(
     records: &mut Vec<RecordMeta>,
 ) -> Result<u64, Error> {
     let kind = ContentKind::Fasta;
-    let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
+    let mut reader = BufReader::new(Cursor::new(first).chain(input));
     let mut block = Vec::new();
     let mut line = Vec::new();
     let mut pending: Option<RecordMeta> = None;
     let mut read_bytes = 0u64;
     let mut flushed_bytes = 0u64;
     loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
+        let n = read_line_bounded(&mut reader, &mut line)?;
         if n == 0 {
             break;
         }
@@ -463,12 +485,12 @@ fn write_fasta<R: Read, W: Write>(
                 record.source_len = line_offset
                     .checked_sub(record.source_offset)
                     .ok_or(Error::InvalidLayout("record offset overflow"))?;
-                records.push(record);
+                try_push(records, record)?;
             }
             pending = Some(RecordMeta {
                 source_offset: line_offset,
                 source_len: 0,
-                name: parse_header_name(&line, b'>'),
+                name: parse_header_name(&line, b'>')?,
             });
         }
         if !block.is_empty() && block.len() + line.len() > BLOCK_TARGET {
@@ -479,7 +501,7 @@ fn write_fasta<R: Read, W: Write>(
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
             block.clear();
         }
-        block.extend_from_slice(&line);
+        try_extend_from_slice(&mut block, &line)?;
         read_bytes = read_bytes
             .checked_add(n as u64)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -498,7 +520,7 @@ fn write_fasta<R: Read, W: Write>(
         record.source_len = read_bytes
             .checked_sub(record.source_offset)
             .ok_or(Error::InvalidLayout("record offset overflow"))?;
-        records.push(record);
+        try_push(records, record)?;
     }
     Ok(read_bytes)
 }
@@ -516,7 +538,7 @@ fn write_fastq<R: Read, W: Write>(
     records: &mut Vec<RecordMeta>,
 ) -> Result<u64, Error> {
     let kind = ContentKind::Fastq;
-    let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
+    let mut reader = BufReader::new(Cursor::new(first).chain(input));
     let mut block = Vec::new();
     let mut read_bytes = 0u64;
     let mut flushed_bytes = 0u64;
@@ -534,15 +556,18 @@ fn write_fastq<R: Read, W: Write>(
                         .ok_or(Error::InvalidLayout("raw length overflow"))?;
                     block.clear();
                 }
-                block.extend_from_slice(&bytes);
+                try_extend_from_slice(&mut block, &bytes)?;
                 read_bytes = read_bytes
                     .checked_add(record_len)
                     .ok_or(Error::InvalidLayout("raw length overflow"))?;
-                records.push(RecordMeta {
-                    source_offset: record_start,
-                    source_len: record_len,
-                    name,
-                });
+                try_push(
+                    records,
+                    RecordMeta {
+                        source_offset: record_start,
+                        source_len: record_len,
+                        name,
+                    },
+                )?;
             }
             RecordRead::Malformed { consumed } => {
                 if !block.is_empty() {
@@ -577,23 +602,21 @@ fn write_fastq<R: Read, W: Write>(
 }
 
 fn read_fastq_record<R: BufRead>(reader: &mut R) -> Result<RecordRead, Error> {
-    let mut header = Vec::new();
-    if reader.read_until(b'\n', &mut header)? == 0 {
+    let mut record = Vec::new();
+    if read_line_bounded(reader, &mut record)? == 0 {
         return Ok(RecordRead::Eof);
     }
-    if header.first() != Some(&b'@') {
-        return Ok(RecordRead::Malformed { consumed: header });
+    if record.first() != Some(&b'@') {
+        return Ok(RecordRead::Malformed { consumed: record });
     }
-    let name = parse_header_name(&header, b'@');
-    let mut record = header;
+    let name = parse_header_name(&record, b'@')?;
     let mut line = Vec::new();
     let mut seq_total = 0u64;
     loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        if read_line_bounded(reader, &mut line)? == 0 {
             return Ok(RecordRead::Malformed { consumed: record });
         }
-        record.extend_from_slice(&line);
+        extend_record(&mut record, &line)?;
         if matches!(line.first(), Some(b'+' | b'-')) {
             break;
         }
@@ -603,11 +626,10 @@ fn read_fastq_record<R: BufRead>(reader: &mut R) -> Result<RecordRead, Error> {
     }
     let mut qual_total = 0u64;
     loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        if read_line_bounded(reader, &mut line)? == 0 {
             return Ok(RecordRead::Malformed { consumed: record });
         }
-        record.extend_from_slice(&line);
+        extend_record(&mut record, &line)?;
         qual_total = qual_total
             .checked_add(line_content_len(&line) as u64)
             .ok_or(Error::InvalidLayout("quality length overflow"))?;
@@ -624,6 +646,47 @@ fn read_fastq_record<R: BufRead>(reader: &mut R) -> Result<RecordRead, Error> {
     })
 }
 
+fn extend_record(record: &mut Vec<u8>, line: &[u8]) -> Result<(), Error> {
+    let next = record
+        .len()
+        .checked_add(line.len())
+        .ok_or(Error::InvalidLayout("FASTQ record exceeds resource limit"))?;
+    if next > MAX_FASTQ_RECORD_BYTES {
+        return Err(Error::InvalidLayout("FASTQ record exceeds resource limit"));
+    }
+    try_reserve_exact(record, line.len())?;
+    try_extend_from_slice(record, line)?;
+    Ok(())
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> Result<usize, Error> {
+    line.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = match newline {
+            Some(index) => index + 1,
+            None => available.len(),
+        };
+        let next = total
+            .checked_add(take)
+            .ok_or(Error::InvalidLayout("input line exceeds resource limit"))?;
+        if next > MAX_LINE_BYTES {
+            return Err(Error::InvalidLayout("input line exceeds resource limit"));
+        }
+        try_extend_from_slice(line, &available[..take])?;
+        reader.consume(take);
+        total = next;
+        if newline.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
 fn line_content_len(line: &[u8]) -> usize {
     if line.ends_with(b"\r\n") {
         line.len() - 2
@@ -634,16 +697,16 @@ fn line_content_len(line: &[u8]) -> usize {
     }
 }
 
-fn parse_header_name(line: &[u8], marker: u8) -> Vec<u8> {
+fn parse_header_name(line: &[u8], marker: u8) -> Result<Vec<u8>, Error> {
     let mut name = Vec::new();
     if line.first() != Some(&marker) {
-        return name;
+        return Ok(name);
     }
     for &byte in line.iter().skip(1) {
         if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
             break;
         }
-        name.push(byte);
+        try_push_byte(&mut name, byte)?;
     }
-    name
+    Ok(name)
 }

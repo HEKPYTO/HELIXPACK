@@ -1,5 +1,7 @@
-use crate::error::Error;
-use crate::format::encode_varint;
+use crate::error::{
+    Error, allocation_error, try_extend_from_slice, try_push, try_push_byte, try_reserve_exact,
+};
+use crate::format::try_encode_varint;
 
 use super::{
     BasePacker, Emitter, OP_HEADER, OP_QUAL_RUN, OP_SEPARATOR, OP_SEQ_RUN, SequenceReader,
@@ -32,8 +34,10 @@ struct Run {
     repeat: u64,
 }
 
-pub(super) fn encode(raw: &[u8]) -> Option<Vec<u8>> {
-    let lines = parse_structure(raw)?;
+pub(super) fn encode(raw: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let Some(lines) = parse_structure(raw)? else {
+        return Ok(None);
+    };
     let mut t_count = 0u64;
     let mut u_count = 0u64;
     for line in &lines {
@@ -52,6 +56,7 @@ pub(super) fn encode(raw: &[u8]) -> Option<Vec<u8>> {
     let alphabet = if u_count > t_count { 1u8 } else { 0u8 };
 
     let mut seq_stream = Vec::new();
+    try_reserve_exact(&mut seq_stream, raw.len().div_ceil(4))?;
     let mut exceptions = Vec::new();
     let mut quality_raw = Vec::new();
     let mut fmt_stream = Vec::new();
@@ -63,63 +68,72 @@ pub(super) fn encode(raw: &[u8]) -> Option<Vec<u8>> {
         let slice = &raw[line.start..line.end];
         match line.kind {
             LINE_HEADER => {
-                flush_run(&mut fmt_stream, &mut run);
-                fmt_stream.push(OP_HEADER);
-                encode_varint(slice.len() as u64, &mut fmt_stream);
-                fmt_stream.extend_from_slice(slice);
+                flush_run(&mut fmt_stream, &mut run)?;
+                try_push_byte(&mut fmt_stream, OP_HEADER)?;
+                try_encode_varint(slice.len() as u64, &mut fmt_stream)?;
+                try_extend_from_slice(&mut fmt_stream, slice)?;
             }
             LINE_SEPARATOR => {
-                flush_run(&mut fmt_stream, &mut run);
-                fmt_stream.push(OP_SEPARATOR);
-                encode_varint(slice.len() as u64, &mut fmt_stream);
-                fmt_stream.extend_from_slice(slice);
+                flush_run(&mut fmt_stream, &mut run)?;
+                try_push_byte(&mut fmt_stream, OP_SEPARATOR)?;
+                try_encode_varint(slice.len() as u64, &mut fmt_stream)?;
+                try_extend_from_slice(&mut fmt_stream, slice)?;
             }
             LINE_SEQUENCE => {
                 let (content_len, term) = split_terminator(slice);
-                push_run(&mut fmt_stream, &mut run, OP_SEQ_RUN, content_len, term);
+                push_run(&mut fmt_stream, &mut run, OP_SEQ_RUN, content_len, term)?;
                 for &byte in &slice[..content_len] {
                     if let Some(code) = canonical_code(alphabet, byte) {
                         packer.push(code, &mut seq_stream);
                         pending_delta += 1;
                     } else {
-                        encode_varint(pending_delta, &mut exceptions);
-                        exceptions.push(byte);
+                        try_encode_varint(pending_delta, &mut exceptions)?;
+                        try_push_byte(&mut exceptions, byte)?;
                         pending_delta = 0;
                     }
                 }
             }
             LINE_QUALITY => {
                 let (content_len, term) = split_terminator(slice);
-                push_run(&mut fmt_stream, &mut run, OP_QUAL_RUN, content_len, term);
-                quality_raw.extend_from_slice(&slice[..content_len]);
+                push_run(&mut fmt_stream, &mut run, OP_QUAL_RUN, content_len, term)?;
+                try_extend_from_slice(&mut quality_raw, &slice[..content_len])?;
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    flush_run(&mut fmt_stream, &mut run);
+    flush_run(&mut fmt_stream, &mut run)?;
     packer.finish(&mut seq_stream);
+    if packer.failed() {
+        return Err(allocation_error());
+    }
 
-    let rle = encode_rle(&quality_raw);
+    let rle = encode_rle(&quality_raw)?;
     let (quality_mode, quality_stream) = if rle.len() < quality_raw.len() {
         (QUALITY_RLE, rle)
     } else {
         (QUALITY_RAW, quality_raw)
     };
 
-    let mut payload = Vec::with_capacity(
-        seq_stream.len() + exceptions.len() + quality_stream.len() + fmt_stream.len() + 32,
-    );
-    payload.push(alphabet);
-    payload.push(quality_mode);
-    encode_varint(seq_stream.len() as u64, &mut payload);
-    encode_varint(exceptions.len() as u64, &mut payload);
-    encode_varint(quality_stream.len() as u64, &mut payload);
-    encode_varint(fmt_stream.len() as u64, &mut payload);
-    payload.extend_from_slice(&seq_stream);
-    payload.extend_from_slice(&exceptions);
-    payload.extend_from_slice(&quality_stream);
-    payload.extend_from_slice(&fmt_stream);
-    Some(payload)
+    let total = seq_stream
+        .len()
+        .checked_add(exceptions.len())
+        .and_then(|value| value.checked_add(quality_stream.len()))
+        .and_then(|value| value.checked_add(fmt_stream.len()))
+        .and_then(|value| value.checked_add(32))
+        .ok_or_else(allocation_error)?;
+    let mut payload = Vec::new();
+    try_reserve_exact(&mut payload, total)?;
+    try_push_byte(&mut payload, alphabet)?;
+    try_push_byte(&mut payload, quality_mode)?;
+    try_encode_varint(seq_stream.len() as u64, &mut payload)?;
+    try_encode_varint(exceptions.len() as u64, &mut payload)?;
+    try_encode_varint(quality_stream.len() as u64, &mut payload)?;
+    try_encode_varint(fmt_stream.len() as u64, &mut payload)?;
+    try_extend_from_slice(&mut payload, &seq_stream)?;
+    try_extend_from_slice(&mut payload, &exceptions)?;
+    try_extend_from_slice(&mut payload, &quality_stream)?;
+    try_extend_from_slice(&mut payload, &fmt_stream)?;
+    Ok(Some(payload))
 }
 
 pub(super) fn decode_stream(
@@ -525,72 +539,90 @@ impl<'a> QualityReader<'a> {
     }
 }
 
-fn parse_structure(raw: &[u8]) -> Option<Vec<LineRef>> {
+fn parse_structure(raw: &[u8]) -> Result<Option<Vec<LineRef>>, Error> {
     let mut lines = Vec::new();
     let mut position = 0usize;
     while position < raw.len() {
         let header_end = find_line_end(raw, position);
         if raw[position] != b'@' {
-            return None;
+            return Ok(None);
         }
-        lines.push(LineRef {
-            start: position,
-            end: header_end,
-            kind: LINE_HEADER,
-        });
+        try_push(
+            &mut lines,
+            LineRef {
+                start: position,
+                end: header_end,
+                kind: LINE_HEADER,
+            },
+        )?;
         position = header_end;
         let mut seq_total = 0u64;
         loop {
             if position >= raw.len() {
-                return None;
+                return Ok(None);
             }
             let end = find_line_end(raw, position);
             let line = &raw[position..end];
             if matches!(line.first(), Some(b'+' | b'-')) {
-                lines.push(LineRef {
-                    start: position,
-                    end,
-                    kind: LINE_SEPARATOR,
-                });
+                try_push(
+                    &mut lines,
+                    LineRef {
+                        start: position,
+                        end,
+                        kind: LINE_SEPARATOR,
+                    },
+                )?;
                 position = end;
                 break;
             }
             let (content_len, _) = split_terminator(line);
-            seq_total = seq_total.checked_add(content_len as u64)?;
-            lines.push(LineRef {
-                start: position,
-                end,
-                kind: LINE_SEQUENCE,
-            });
+            let Some(next) = seq_total.checked_add(content_len as u64) else {
+                return Ok(None);
+            };
+            seq_total = next;
+            try_push(
+                &mut lines,
+                LineRef {
+                    start: position,
+                    end,
+                    kind: LINE_SEQUENCE,
+                },
+            )?;
             position = end;
         }
         let mut qual_total = 0u64;
         loop {
             if position >= raw.len() {
-                return None;
+                return Ok(None);
             }
             let end = find_line_end(raw, position);
             let line = &raw[position..end];
             let (content_len, _) = split_terminator(line);
-            qual_total = qual_total.checked_add(content_len as u64)?;
+            let Some(next) = qual_total.checked_add(content_len as u64) else {
+                return Ok(None);
+            };
+            qual_total = next;
             if qual_total > seq_total {
-                return None;
+                return Ok(None);
             }
-            lines.push(LineRef {
-                start: position,
-                end,
-                kind: LINE_QUALITY,
-            });
+            try_push(
+                &mut lines,
+                LineRef {
+                    start: position,
+                    end,
+                    kind: LINE_QUALITY,
+                },
+            )?;
             position = end;
             if qual_total == seq_total {
                 break;
             }
         }
     }
-    Some(lines)
+    Ok(Some(lines))
 }
 
-fn encode_rle(bytes: &[u8]) -> Vec<u8> {
+fn encode_rle(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -599,10 +631,10 @@ fn encode_rle(bytes: &[u8]) -> Vec<u8> {
         while index < bytes.len() && bytes[index] == byte {
             index += 1;
         }
-        encode_varint((index - start) as u64, &mut out);
-        out.push(byte);
+        try_encode_varint((index - start) as u64, &mut out)?;
+        try_push_byte(&mut out, byte)?;
     }
-    out
+    Ok(out)
 }
 
 fn push_run(
@@ -611,29 +643,31 @@ fn push_run(
     opcode: u8,
     content_len: usize,
     term: u8,
-) {
+) -> Result<(), Error> {
     if let Some(active) = run.as_mut()
         && active.opcode == opcode
         && active.content_len == content_len
         && active.term == term
     {
         active.repeat += 1;
-        return;
+        return Ok(());
     }
-    flush_run(fmt_stream, run);
+    flush_run(fmt_stream, run)?;
     *run = Some(Run {
         opcode,
         content_len,
         term,
         repeat: 1,
     });
+    Ok(())
 }
 
-fn flush_run(fmt_stream: &mut Vec<u8>, run: &mut Option<Run>) {
+fn flush_run(fmt_stream: &mut Vec<u8>, run: &mut Option<Run>) -> Result<(), Error> {
     if let Some(active) = run.take() {
-        fmt_stream.push(active.opcode);
-        encode_varint(active.content_len as u64, fmt_stream);
-        fmt_stream.push(active.term);
-        encode_varint(active.repeat, fmt_stream);
+        try_push_byte(fmt_stream, active.opcode)?;
+        try_encode_varint(active.content_len as u64, fmt_stream)?;
+        try_push_byte(fmt_stream, active.term)?;
+        try_encode_varint(active.repeat, fmt_stream)?;
     }
+    Ok(())
 }

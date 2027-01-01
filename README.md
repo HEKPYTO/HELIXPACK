@@ -20,17 +20,22 @@ code.
 
 ## Release status and limits
 
-HelixPack 0.2.0 is production-ready for the supported platforms and features in this README. It does
-not claim support beyond them.
+HelixPack 0.2.0 is the current release for the supported platforms and features documented here. It
+does not claim support beyond them.
 
 - Supported prebuilt platforms are Linux x86-64 glibc and Linux arm64 glibc. Other targets, including
   macOS and Windows, are unsupported and not release-gated, and no release artifacts are provided
   for them. Rust 1.88 or newer is required; release builds pin Rust 1.88.0.
 - `-t` and `--threads` apply to compression only and accept 1 to 256 threads (default 1). Archive
-  output is byte-identical for every accepted thread count. Decompression, verification, and
-  extraction are sequential. Blocks target 8 MiB, so E. coli K-12 MG1655 fits in one block and extra
-  threads do not speed up its compression. Pending raw blocks flush at the thread count or 64 MiB,
-  whichever comes first. Oversized records can still require memory proportional to record size.
+  output is byte-identical for every accepted thread count, verified by tests and determinism
+  scripts. Decompression, verification, and extraction are sequential. Blocks target 8 MiB, so
+  E. coli K-12 MG1655 fits in one block and extra threads do not speed up its compression. Pending
+  raw blocks flush at the thread count or 64 MiB, whichever comes first.
+- Resource and error limits: archive metadata (block table plus record index) is capped at 64 MiB;
+  compression caps FASTA/FASTQ input lines at 8 MiB and FASTQ records at 64 MiB. Malformed metadata,
+  oversized lines or records, and allocation failures return nonzero typed errors instead of
+  aborting. Failed path writes remove temporary files and leave any existing destination unchanged.
+  Extraction can still require memory proportional to the selected record size.
 - FASTA and FASTQ codecs retain known archive-size and performance losses against gzip, zstd, and
   GenZ on the committed FASTQ dataset. See [benches/README.md](benches/README.md) for benchmark
   tables and methods.
@@ -38,11 +43,20 @@ not claim support beyond them.
   repair command. Archives are verified, and failed path writes preserve an existing destination with
   no partial output. Recovery means re-extracting or restoring from the original input or a verified
   copy.
-- Modeled format, codec, archive validation, CLI, and FFI invariants are formally verified.
-  Operating-system file I/O, clap parser internals, and arbitrary C callbacks rely on tests and
-  fuzzing. No external security audit is claimed.
-- Supply chain: each release archive has a per-archive SHA-256 file, a combined `SHA256SUMS` file, an
-  SPDX SBOM, and GitHub provenance attestations. Packaging is reproducible.
+- Formal modeling covers only pure helper properties: varint, header, footer, and block-entry
+  encoding and parsing; bounded record-index parsing; canonical base mapping, bounded 2-bit packing,
+  line classification, bounded exception routing, raw-block decoding, codec classification, and
+  stream-budget/chunk accounting; archive layout and record-overlap arithmetic; thread-count
+  validation; pure CLI selection and exit-code mapping; and pure C ABI status, argument, buffer-plan,
+  and callback-status helpers. Archive file I/O, metadata validation, full FASTA/FASTQ codecs and
+  decompression, CRC32C and BLAKE3 guarantees, CLI process wiring and atomic file operations, and C
+  ABI pointer, handle-lifetime, memory, reentrancy, and callback behavior are not formally modeled
+  and rely on tests, fuzzing, and caller contracts. Public workflows do not run formal models. No
+  external security audit is claimed.
+- Supply chain: release archives include an SPDX SBOM, README, LICENSE, and `THIRD_PARTY_NOTICES`;
+  the release publishes per-archive `.sha256` files, a sorted `SHA256SUMS`, the SBOM,
+  `THIRD_PARTY_NOTICES`, and GitHub provenance attestations for every asset. Packaging is normalized
+  and repeated builds are compared per target.
 
 ## Features
 
@@ -52,15 +66,16 @@ not claim support beyond them.
 - Uses a lossless 2-bit sequence codec for FASTA and FASTQ blocks.
 - Verifies archives with mandatory CRC32C block checksums, a metadata CRC32C, and a BLAKE3 stream
   digest.
-- Lists and extracts records by name or zero-based ordinal. Extraction reads only blocks that overlap
-  the selected record.
+- Lists and extracts records by raw name bytes or zero-based ordinal. Extraction reads only blocks
+  that overlap the selected record.
 - Provides a Rust library, CLI, `info --json`, and C ABI static library. No Python or JavaScript
   runtime is required.
 - Writes compressed archives to stdout when `-o` is omitted.
 - Compresses blocks concurrently with `-t` and `--threads` from 1 to 256 threads; output is
   byte-identical across thread counts.
-- Produces identical archive bytes for the same input and options across supported platforms and
-  thread counts.
+- Writer and codec logic is deterministic: thread-count tests verify identical output, and
+  cross-platform tests pin BLAKE3 hashes for multi-block generic, FASTA, and FASTQ archives on both
+  supported Linux targets. Public CI does not directly compare archive files across machines.
 
 ## Quick start
 
@@ -83,8 +98,22 @@ cmp genome.fa genome.fa.out
 Prebuilt archives are on the
 [v0.2.0 release](https://github.com/HEKPYTO/HELIXPACK/releases/tag/v0.2.0):
 `helixpack-linux-x86_64.tar.gz` and `helixpack-linux-aarch64.tar.gz`. Each archive has a `.sha256`
-checksum file; the release also publishes `SHA256SUMS` and `helixpack.spdx.json`. Verify a download
-with `sha256sum -c <archive>.sha256` or `shasum -a 256 -c <archive>.sha256`.
+checksum file; the release also publishes `SHA256SUMS`, `helixpack.spdx.json`, and
+`THIRD_PARTY_NOTICES`. Verify a download with `sha256sum -c <archive>.sha256` or
+`shasum -a 256 -c <archive>.sha256`.
+
+## CLI contract
+
+Commands are `compress`, `decompress`, `test`, `list`, `info`, and `extract`; see
+[src/cli/README.md](src/cli/README.md) for options and atomic output rules. Exit codes are `0`
+success, `1` corruption or I/O error, and `2` usage error.
+
+On Unix/Linux, `extract --record NAME` accepts raw name bytes, including non-UTF-8 names. On
+non-Unix platforms, `--record` requires valid UTF-8. Duplicate names select the first matching record
+in index order; use `--ordinal` to select another occurrence. `list` emits each record as four
+TAB-separated fields followed by LF: ordinal, raw name bytes, source offset, and source length. Name
+bytes are not escaped, so a name containing TAB or LF bytes is emitted raw and can make line parsing
+ambiguous.
 
 ## Results
 
@@ -127,31 +156,50 @@ cargo deny check
 ./scripts/bench.sh
 ./scripts/check-fuzz.sh
 ./scripts/check-c-abi.sh
+./scripts/check-hostile.sh
+./scripts/check-docs.sh
+./scripts/check-notices.sh
 ./scripts/check-reproducibility.sh
 ```
 
-`check-reproducibility.sh` builds and packages the release twice in separate target directories and
-compares the archive bytes. It needs `cargo-sbom` or an SPDX SBOM supplied through
-`HELIXPACK_SBOM`. Release packaging uses `./scripts/package-release.sh STAGE_DIR OUTPUT_TAR_GZ` and
-`./scripts/verify-release.sh ARCHIVE...` to check archive layout, checksums, embedded version, and
-recovery behavior.
+`generate-notices.sh` regenerates `THIRD_PARTY_NOTICES` from the locked dependency graph for both
+Linux targets; `check-notices.sh` verifies the tracked file matches. `check-docs.sh` checks relative
+links in tracked README files. `check-hostile.sh` checks low-memory rejection of hostile metadata and
+oversized inputs. `check-reproducibility.sh` builds and packages the release twice in separate
+target directories for one target and compares the archive bytes. It needs `cargo-sbom` or an SPDX
+SBOM supplied through `HELIXPACK_SBOM`. Release packaging uses
+`./scripts/package-release.sh STAGE_DIR OUTPUT_TAR_GZ` and `./scripts/verify-release.sh ARCHIVE...`
+to check archive layout, checksums, embedded version, and recovery behavior.
 
 ## CI and release
 
-CI runs formatting, Clippy with warnings denied, tests on stable and Rust 1.88.0, and dependency
-checks. A two-platform Linux matrix covers Linux x86-64 and Linux arm64.
-Each entry runs tests, C ABI checks, corpus roundtrip, determinism checks, and a release-binary
-smoke test. The Linux x86-64 entry also runs the benchmark baseline check. The fuzz workflow runs all
-five targets for 300 seconds each daily or on manual dispatch.
+CI runs `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and
+`cargo test --locked` on stable, plus `cargo test --locked` on Rust 1.88.0. Dependency policy checks
+cover advisories, bans, licenses, and sources. A native two-platform Linux matrix covers Linux
+x86-64 and Linux arm64. Each entry checks the runner host triple, runs tests, builds debug and
+release binaries, checks C ABI smoke tests, fetches pinned datasets, runs corpus roundtrips and
+thread determinism checks, and runs a release-binary smoke test. The Linux x86-64 entry also runs
+`./scripts/check-docs.sh`, `./scripts/check-notices.sh`, `./scripts/check-hostile.sh`, and
+`./scripts/check-bench.sh`. The fuzz workflow runs all five targets for 300 seconds each daily or on
+manual dispatch.
 
-Release tags `v*` must match the Cargo package version. The release workflow pins Rust 1.88.0, runs
-dependency checks, generates an SPDX 2.3 JSON SBOM, runs 300 seconds of fuzzing per target, checks
-reproducible packaging on both Linux platforms, and builds archives for Linux x86-64 and Linux arm64.
-Each archive includes the binary, static C ABI library, header,
-`C-ABI.md`, man page, completions, SBOM, README, and LICENSE. The workflow publishes per-archive
-`.sha256` files, a sorted `SHA256SUMS` file, the SBOM, and GitHub provenance attestations for every
-asset. Packaging normalizes timestamps, ownership, and permissions and compares two builds for
-byte-identical archives. No release step performs code signing or notarization.
+Public workflows do not run formal helper models or perform an external security audit, and do not
+directly compare archive files across the two Linux targets; both targets run the same pinned
+archive-byte tests.
+
+Release tags `v*` must match the Cargo package version. The version, check, SBOM, reproducibility,
+and build jobs pin Rust 1.88.0; the fuzz job uses nightly. The check job runs `cargo fmt --check`,
+`cargo clippy --all-targets --locked -- -D warnings`, `./scripts/check-docs.sh`, and
+`./scripts/check-notices.sh`. The workflow runs dependency checks, generates an SPDX 2.3 JSON SBOM,
+runs 300 seconds of fuzzing per target, and checks reproducible packaging per target. It builds
+archives for Linux x86-64 and Linux arm64; the Linux x86-64 build job also runs
+`./scripts/check-hostile.sh` and `./scripts/check-bench.sh`. Each archive includes the binary, static
+C ABI library, header, `C-ABI.md`, man page, completions, SBOM, README, LICENSE, and
+`THIRD_PARTY_NOTICES`. The workflow publishes two archives, two `.sha256` sidecars, a sorted
+`SHA256SUMS` file, `helixpack.spdx.json`,
+`THIRD_PARTY_NOTICES`, and provenance attestations for all seven assets, then verifies the downloaded
+release assets. Packaging normalizes timestamps, ownership, and permissions and compares two builds
+per target for byte-identical archives. No release step performs code signing or notarization.
 
 ## Documentation
 
@@ -163,26 +211,37 @@ byte-identical archives. No release step performs code signing or notarization.
 | [src/codec/README.md](src/codec/README.md) | Raw, FASTA, and FASTQ block codecs, streaming, and verification scope |
 | [src/cli/README.md](src/cli/README.md) | CLI commands, atomic output, recovery, limits, and exit codes |
 | [src/error/README.md](src/error/README.md) | Typed errors and exit code mapping |
-| [src/format/README.md](src/format/README.md) | Archive format v1 layout and metadata checksum coverage |
+| [src/format/README.md](src/format/README.md) | Normative format v1 contract: wire grammar, checksums, codecs, validation, determinism, and limits |
 | [include/README.md](include/README.md) | C ABI functions, status codes, buffer rules, platforms, and limits |
 | [tests/README.md](tests/README.md) | Test layout, coverage, golden vectors, and fuzzing |
-| [scripts/README.md](scripts/README.md) | Corpus, determinism, benchmark, fuzz, release, and C ABI scripts |
+| [scripts/README.md](scripts/README.md) | Corpus, determinism, benchmark, fuzz, notices, documentation, release, and C ABI scripts |
 | [man/README.md](man/README.md) | Manual page source, limits, and installation |
 | [completions/README.md](completions/README.md) | Bash, Zsh, and Fish completions |
 | [fuzz/README.md](fuzz/README.md) | Five fuzz targets and local runner |
+| [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) | Third-party dependency license notices |
 
-## Support and security
+## Support, security, and compatibility
 
 Report bugs in the [repository issue tracker](https://github.com/HEKPYTO/HELIXPACK/issues). Include
 the HelixPack version from `helixpack --version`, operating system and architecture, and a minimal
 input or archive that reproduces the problem. Supported platforms are Linux x86-64 glibc and Linux
 arm64 glibc; other targets are unsupported and not release-gated.
 
+Security fixes are provided for the current 0.2.x release line while it is current. No long-term
+support or older-release backport promise is made. Format version 1.0 is frozen and read/write
+compatible across 0.2.x; any incompatible wire-format change requires a new major format version.
+Deprecations, including deprecation of v1 read or write support, are announced in release notes or
+the changelog before removal. Upgrades replace the binary; HelixPack stores no configuration or
+state directory.
+
 Report security issues privately through
 [GitHub private vulnerability reporting](https://github.com/HEKPYTO/HELIXPACK/security/advisories/new).
 Do not include vulnerability details in a public issue. Checksums detect accidental corruption and do
-not authenticate archives against tampering. No external security audit is claimed.
+not authenticate archives against tampering. Checksums and provenance attestations do not replace
+cryptographic signatures. Release binaries are not code-signed or notarized, and no external security
+audit is claimed. The binaries and libraries make no network calls and collect no telemetry.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE). Third-party dependency licenses are listed in
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

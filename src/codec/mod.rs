@@ -3,7 +3,7 @@ mod fastq;
 
 use std::borrow::Cow;
 
-use crate::error::Error;
+use crate::error::{Error, try_extend_from_slice, try_push, try_push_byte, try_reserve_exact};
 use crate::format::{ContentKind, decode_varint};
 
 pub const CODEC_RAW: u32 = 0;
@@ -54,17 +54,27 @@ pub fn validate_codec_id(codec_id: u32, kind: ContentKind) -> Result<(), Error> 
 }
 
 pub fn encode_block<'a>(kind: ContentKind, raw: &'a [u8]) -> (u32, Cow<'a, [u8]>) {
+    match try_encode_block(kind, raw) {
+        Ok(encoded) => encoded,
+        Err(_) => (CODEC_RAW, Cow::Borrowed(raw)),
+    }
+}
+
+pub(crate) fn try_encode_block<'a>(
+    kind: ContentKind,
+    raw: &'a [u8],
+) -> Result<(u32, Cow<'a, [u8]>), Error> {
     let encoded = match kind {
         ContentKind::Generic => None,
-        ContentKind::Fasta => Some((CODEC_FASTA_STREAM_V1, fasta::encode(raw))),
-        ContentKind::Fastq => fastq::encode(raw).map(|payload| (CODEC_FASTQ_STREAM_V1, payload)),
+        ContentKind::Fasta => Some((CODEC_FASTA_STREAM_V1, fasta::encode(raw)?)),
+        ContentKind::Fastq => fastq::encode(raw)?.map(|payload| (CODEC_FASTQ_STREAM_V1, payload)),
     };
     if let Some((codec_id, payload)) = encoded
         && payload.len() < raw.len()
     {
-        return (codec_id, Cow::Owned(payload));
+        return Ok((codec_id, Cow::Owned(payload)));
     }
-    (CODEC_RAW, Cow::Borrowed(raw))
+    Ok((CODEC_RAW, Cow::Borrowed(raw)))
 }
 
 pub fn decode_block<'a>(
@@ -83,15 +93,28 @@ pub fn decode_block<'a>(
         CODEC_FASTA_STREAM_V1 | CODEC_FASTQ_STREAM_V1 => {
             let mut out = Vec::new();
             decode_block_to(codec_id, stored, raw_len, block_index, &mut |chunk| {
-                out.try_reserve(chunk.len())
-                    .map_err(|_| block_error(block_index, "decoded length overflow"))?;
-                out.extend_from_slice(chunk);
+                try_extend_from_slice(&mut out, chunk)?;
                 Ok(())
             })?;
             Ok(Cow::Owned(out))
         }
         other => Err(Error::UnsupportedCodec(other)),
     }
+}
+
+pub(crate) fn decode_raw_block_to(
+    stored: &[u8],
+    raw_len: u64,
+    block_index: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if stored.len() as u64 != raw_len {
+        return Err(block_error(block_index, "raw block length mismatch"));
+    }
+    for chunk in stored.chunks(STREAM_CHUNK_SIZE) {
+        sink(chunk)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_block_to(
@@ -102,15 +125,7 @@ pub(crate) fn decode_block_to(
     sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     match classify_block_codec(codec_id)? {
-        BlockCodec::Raw => {
-            if stored.len() as u64 != raw_len {
-                return Err(block_error(block_index, "raw block length mismatch"));
-            }
-            for chunk in stored.chunks(STREAM_CHUNK_SIZE) {
-                sink(chunk)?;
-            }
-            Ok(())
-        }
+        BlockCodec::Raw => decode_raw_block_to(stored, raw_len, block_index, sink),
         BlockCodec::FastaStream => fasta::decode_stream(stored, raw_len, block_index, sink),
         BlockCodec::FastqStream => fastq::decode_stream(stored, raw_len, block_index, sink),
     }
@@ -179,27 +194,47 @@ pub(super) fn canonical_byte(alphabet: u8, code: u8) -> u8 {
 pub(super) struct BasePacker {
     acc: u8,
     bits: u8,
+    failed: bool,
 }
 
 impl BasePacker {
     pub(super) fn new() -> Self {
-        BasePacker { acc: 0, bits: 0 }
+        BasePacker {
+            acc: 0,
+            bits: 0,
+            failed: false,
+        }
     }
 
     pub(super) fn push(&mut self, code: u8, out: &mut Vec<u8>) {
+        if self.failed {
+            return;
+        }
         self.acc |= code << self.bits;
         self.bits += 2;
         if self.bits == 8 {
+            if out.len() == out.capacity() {
+                self.failed = true;
+                return;
+            }
             out.push(self.acc);
             self.acc = 0;
             self.bits = 0;
         }
     }
 
-    pub(super) fn finish(self, out: &mut Vec<u8>) {
+    pub(super) fn finish(&mut self, out: &mut Vec<u8>) {
         if self.bits != 0 {
+            if out.len() == out.capacity() {
+                self.failed = true;
+                return;
+            }
             out.push(self.acc);
         }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed
     }
 }
 
@@ -239,10 +274,7 @@ pub(super) fn parse_exceptions(
         if position >= total_content {
             return Err(block_error(block_index, "exception position out of range"));
         }
-        entries
-            .try_reserve(1)
-            .map_err(|_| block_error(block_index, "exception allocation failed"))?;
-        entries.push(ExceptionEntry { position, byte });
+        try_push(&mut entries, ExceptionEntry { position, byte })?;
     }
     Ok(entries)
 }
@@ -329,9 +361,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<Self, Error> {
         let budget = StreamBudget::new(limit, block_index)?;
         let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(STREAM_CHUNK_SIZE)
-            .map_err(|_| block_error(block_index, "decoded buffer allocation failed"))?;
+        try_reserve_exact(&mut buffer, STREAM_CHUNK_SIZE)?;
         Ok(Emitter {
             sink,
             buffer,
@@ -352,7 +382,7 @@ impl<'a> Emitter<'a> {
         if self.buffer.len() == STREAM_CHUNK_SIZE {
             self.flush()?;
         }
-        self.buffer.push(byte);
+        try_push_byte(&mut self.buffer, byte)?;
         Ok(())
     }
 
@@ -364,7 +394,7 @@ impl<'a> Emitter<'a> {
         let mut rest = bytes;
         while !rest.is_empty() {
             let take = stream_chunk_take(self.buffer.len(), rest.len());
-            self.buffer.extend_from_slice(&rest[..take]);
+            try_extend_from_slice(&mut self.buffer, &rest[..take])?;
             rest = &rest[take..];
             if self.buffer.len() == STREAM_CHUNK_SIZE {
                 self.flush()?;

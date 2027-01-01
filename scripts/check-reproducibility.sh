@@ -37,6 +37,10 @@ if [ ! -f "$sbom" ]; then
   exit 1
 fi
 sbom="$(cd "$(dirname "$sbom")" && pwd)/$(basename "$sbom")"
+if [ ! -f "$repo_root/THIRD_PARTY_NOTICES" ]; then
+  echo "reproducibility: missing $repo_root/THIRD_PARTY_NOTICES" >&2
+  exit 1
+fi
 
 for pass in 1 2; do
   build_root="$work/build-$pass"
@@ -46,7 +50,7 @@ for pass in 1 2; do
   CARGO_TARGET_DIR="$target_dir" cargo build --release --locked --target "$target" --manifest-path "$repo_root/Cargo.toml"
   cp "$target_dir/$target/release/helixpack" "$stage/"
   cp "$target_dir/$target/release/libhelixpack.a" "$stage/"
-  cp "$repo_root/README.md" "$repo_root/LICENSE" "$repo_root/include/helixpack.h" "$stage/"
+  cp "$repo_root/README.md" "$repo_root/LICENSE" "$repo_root/THIRD_PARTY_NOTICES" "$repo_root/include/helixpack.h" "$stage/"
   cp "$repo_root/include/README.md" "$stage/C-ABI.md"
   cp "$repo_root/man/helixpack.1" "$stage/"
   cp "$repo_root/completions/helixpack.bash" "$repo_root/completions/_helixpack" "$repo_root/completions/helixpack.fish" "$stage/"

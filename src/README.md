@@ -7,7 +7,7 @@
 
 | Module | Responsibility |
 |---|---|
-| [format](format/README.md) | v1 constants, header, block table, record index, footer, varints, metadata checksum coverage |
+| [format](format/README.md) | Normative format v1 contract: layout, varints, checksums, codecs, validation, limits, and interoperability |
 | [codec](codec/README.md) | raw, FASTA stream, and FASTQ stream block codecs |
 | [archive](archive/README.md) | writer, reader, verifier, record access, layout validation helpers |
 | [cli](cli/README.md) | command line parsing, atomic file output, exit codes, command and error contract helpers |
@@ -31,4 +31,5 @@ Tests use `serde_json` to validate JSON output and `tempfile` to create isolated
 These two crates are development dependencies only.
 
 HelixPack requires Rust 1.88 or newer with Cargo. It is CPU only and needs no Python or JavaScript
-runtime.
+runtime. Third-party dependency licenses for supported Linux release archives are listed in
+[THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES).

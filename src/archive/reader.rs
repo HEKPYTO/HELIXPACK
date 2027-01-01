@@ -3,7 +3,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::codec;
-use crate::error::Error;
+use crate::error::{
+    Error, try_extend_from_slice, try_push, try_push_byte, try_reserve_exact, zeroed_vec,
+};
 use crate::format::{
     BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header, RecordMeta, decode_footer,
     metadata_crc32c,
@@ -47,9 +49,9 @@ impl Archive {
 
         let mut header_bytes = [0u8; HEADER_LEN];
         read_at(&mut file, 0, &mut header_bytes)?;
-        let mut table_bytes = vec![0u8; sections.table_len];
+        let mut table_bytes = zeroed_vec(sections.table_len)?;
         read_at(&mut file, footer.block_table_offset, &mut table_bytes)?;
-        let mut index_bytes = vec![0u8; sections.index_len];
+        let mut index_bytes = zeroed_vec(sections.index_len)?;
         read_at(&mut file, footer.record_index_offset, &mut index_bytes)?;
 
         let computed_crc = metadata_crc32c(
@@ -126,7 +128,7 @@ impl Archive {
                     .ok_or(Error::InvalidLayout("length overflow"))?;
                 hasher.update(chunk);
                 if let Some(scanner) = scanner.as_mut() {
-                    scanner.feed(chunk);
+                    scanner.feed(chunk)?;
                 }
                 Ok(())
             })?;
@@ -150,7 +152,7 @@ impl Archive {
             return Err(Error::DigestMismatch);
         }
         if let Some(scanner) = scanner {
-            let scanned = scanner.finish(self.footer.original_len);
+            let scanned = scanner.finish(self.footer.original_len)?;
             if scanned != self.records {
                 return Err(Error::RecordIndexMismatch(
                     "record index does not match content",
@@ -177,28 +179,28 @@ impl Archive {
                 .position(|record| record.name == name)
                 .ok_or(Error::RecordNotFound)?,
         };
-        let record = self.records[index].clone();
-        let record_end = record
-            .source_offset
-            .checked_add(record.source_len)
+        let record = &self.records[index];
+        let record_start = record.source_offset;
+        let record_len = record.source_len;
+        let record_end = record_start
+            .checked_add(record_len)
             .ok_or(Error::InvalidLayout("record bounds overflow"))?;
-        let capacity = usize::try_from(record.source_len)
-            .map_err(|_| Error::InvalidLayout("record too large"))?;
+        let capacity =
+            usize::try_from(record_len).map_err(|_| Error::InvalidLayout("record too large"))?;
+        if capacity > isize::MAX as usize {
+            return Err(Error::InvalidLayout("record too large"));
+        }
         let mut out = Vec::new();
-        out.try_reserve_exact(capacity)
-            .map_err(|_| Error::InvalidLayout("record too large"))?;
+        try_reserve_exact(&mut out, capacity)?;
         for block_index in 0..self.entries.len() {
             let entry = self.entries[block_index];
             let block_end = entry
                 .source_offset
                 .checked_add(entry.raw_len)
                 .ok_or(Error::InvalidLayout("block bounds overflow"))?;
-            let Some(overlap) = layout::block_overlap(
-                record.source_offset,
-                record_end,
-                entry.source_offset,
-                block_end,
-            ) else {
+            let Some(overlap) =
+                layout::block_overlap(record_start, record_end, entry.source_offset, block_end)
+            else {
                 continue;
             };
             let stored = self.read_stored(block_index)?;
@@ -217,9 +219,7 @@ impl Archive {
                         block: block_index as u64,
                         reason: "block shorter than raw length",
                     })?;
-                    out.try_reserve(slice.len())
-                        .map_err(|_| Error::InvalidLayout("record too large"))?;
-                    out.extend_from_slice(slice);
+                    try_extend_from_slice(&mut out, slice)?;
                 }
                 block_pos = chunk_end;
                 Ok(())
@@ -231,7 +231,7 @@ impl Archive {
                 });
             }
         }
-        if out.len() as u64 != record.source_len {
+        if out.len() as u64 != record_len {
             return Err(Error::RecordIndexMismatch(
                 "record range not covered by blocks",
             ));
@@ -279,11 +279,10 @@ impl Archive {
         let entry = self.entries[index];
         let len = usize::try_from(entry.stored_len)
             .map_err(|_| Error::InvalidLayout("block too large"))?;
-        let mut stored = Vec::new();
-        stored
-            .try_reserve_exact(len)
-            .map_err(|_| Error::InvalidLayout("block too large"))?;
-        stored.resize(len, 0);
+        if len > isize::MAX as usize {
+            return Err(Error::InvalidLayout("block too large"));
+        }
+        let mut stored = zeroed_vec(len)?;
         read_at(&mut self.file, self.data_offsets[index], &mut stored)?;
         Ok(stored)
     }
@@ -318,14 +317,14 @@ enum StreamScanner {
 }
 
 impl StreamScanner {
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         match self {
             StreamScanner::Fasta(scanner) => scanner.feed(bytes),
             StreamScanner::Fastq(scanner) => scanner.feed(bytes),
         }
     }
 
-    fn finish(self, original_len: u64) -> Vec<RecordMeta> {
+    fn finish(self, original_len: u64) -> Result<Vec<RecordMeta>, Error> {
         match self {
             StreamScanner::Fasta(scanner) => scanner.finish(original_len),
             StreamScanner::Fastq(scanner) => scanner.finish(original_len),
@@ -356,16 +355,19 @@ impl FastaScanner {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         for &byte in bytes {
             let byte_offset = self.offset;
             if self.at_line_start && byte == b'>' {
                 if let Some(record) = self.pending.take() {
-                    self.records.push(RecordMeta {
-                        source_offset: record.start,
-                        source_len: byte_offset - record.start,
-                        name: record.name,
-                    });
+                    try_push(
+                        &mut self.records,
+                        RecordMeta {
+                            source_offset: record.start,
+                            source_len: byte_offset - record.start,
+                            name: record.name,
+                        },
+                    )?;
                 }
                 self.pending = Some(PendingRecord {
                     start: byte_offset,
@@ -378,24 +380,28 @@ impl FastaScanner {
                 if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
                     record.name_done = true;
                 } else {
-                    record.name.push(byte);
+                    try_push_byte(&mut record.name, byte)?;
                 }
             }
             self.at_line_start = byte == b'\n';
             self.offset += 1;
         }
+        Ok(())
     }
 
-    fn finish(self, original_len: u64) -> Vec<RecordMeta> {
+    fn finish(self, original_len: u64) -> Result<Vec<RecordMeta>, Error> {
         let mut records = self.records;
         if let Some(record) = self.pending {
-            records.push(RecordMeta {
-                source_offset: record.start,
-                source_len: original_len.saturating_sub(record.start),
-                name: record.name,
-            });
+            try_push(
+                &mut records,
+                RecordMeta {
+                    source_offset: record.start,
+                    source_len: original_len.saturating_sub(record.start),
+                    name: record.name,
+                },
+            )?;
         }
-        records
+        Ok(records)
     }
 }
 
@@ -434,30 +440,31 @@ impl FastqScanner {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if self.failed {
-            return;
+            return Ok(());
         }
         for &byte in bytes {
             if byte == b'\n' {
                 let mut line = std::mem::take(&mut self.line);
-                line.push(b'\n');
+                try_push_byte(&mut line, b'\n')?;
                 let line_end = self.offset + 1;
                 if !self.failed {
-                    self.process_line(&line, line_end);
+                    self.process_line(&line, line_end)?;
                 }
                 line.clear();
                 self.line = line;
                 self.offset = line_end;
                 self.line_start = line_end;
             } else {
-                self.line.push(byte);
+                try_push_byte(&mut self.line, byte)?;
                 self.offset += 1;
             }
         }
+        Ok(())
     }
 
-    fn process_line(&mut self, line: &[u8], line_end: u64) {
+    fn process_line(&mut self, line: &[u8], line_end: u64) -> Result<(), Error> {
         let content_len = if line.ends_with(b"\r\n") {
             line.len() - 2
         } else if line.ends_with(b"\n") {
@@ -469,7 +476,7 @@ impl FastqScanner {
             FastqPhase::Header => {
                 if line.first() != Some(&b'@') {
                     self.failed = true;
-                    return;
+                    return Ok(());
                 }
                 self.record_start = self.line_start;
                 self.name.clear();
@@ -479,7 +486,7 @@ impl FastqScanner {
                         if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
                             name_done = true;
                         } else {
-                            self.name.push(byte);
+                            try_push_byte(&mut self.name, byte)?;
                         }
                     }
                 }
@@ -491,13 +498,13 @@ impl FastqScanner {
                 if matches!(line.first(), Some(b'+' | b'-')) {
                     self.phase = FastqPhase::Quality;
                     self.qual_len = 0;
-                    return;
+                    return Ok(());
                 }
                 self.seq_len = match self.seq_len.checked_add(content_len as u64) {
                     Some(value) => value,
                     None => {
                         self.failed = true;
-                        return;
+                        return Ok(());
                     }
                 };
             }
@@ -506,37 +513,41 @@ impl FastqScanner {
                     Some(value) => value,
                     None => {
                         self.failed = true;
-                        return;
+                        return Ok(());
                     }
                 };
                 if self.qual_len > self.seq_len {
                     self.failed = true;
-                    return;
+                    return Ok(());
                 }
                 if self.qual_len == self.seq_len {
                     let source_len = match line_end.checked_sub(self.record_start) {
                         Some(value) => value,
                         None => {
                             self.failed = true;
-                            return;
+                            return Ok(());
                         }
                     };
-                    self.records.push(RecordMeta {
-                        source_offset: self.record_start,
-                        source_len,
-                        name: std::mem::take(&mut self.name),
-                    });
+                    try_push(
+                        &mut self.records,
+                        RecordMeta {
+                            source_offset: self.record_start,
+                            source_len,
+                            name: std::mem::take(&mut self.name),
+                        },
+                    )?;
                     self.phase = FastqPhase::Header;
                 }
             }
         }
+        Ok(())
     }
 
-    fn finish(mut self, original_len: u64) -> Vec<RecordMeta> {
+    fn finish(mut self, original_len: u64) -> Result<Vec<RecordMeta>, Error> {
         if !self.failed && !self.line.is_empty() {
             let line = std::mem::take(&mut self.line);
-            self.process_line(&line, original_len);
+            self.process_line(&line, original_len)?;
         }
-        self.records
+        Ok(self.records)
     }
 }

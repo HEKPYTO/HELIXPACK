@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -18,6 +20,11 @@ fn vector_path(name: &str) -> std::path::PathBuf {
 }
 
 fn run(args: &[&str]) -> Output {
+    bin().args(args).output().expect("run helixpack")
+}
+
+#[cfg(unix)]
+fn run_os(args: &[OsString]) -> Output {
     bin().args(args).output().expect("run helixpack")
 }
 
@@ -406,6 +413,131 @@ fn cli_extract_reads_records_by_name_and_ordinal() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(fs::read(&missing_out).expect("read keep"), b"keep");
     assert_eq!(entry_count(dir.path()), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_list_and_extract_preserve_raw_record_name_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("raw.fa");
+    let archive = dir.path().join("raw.hlx");
+    let record = b">seq\xff\nACGT\n";
+    fs::write(&input, record).expect("write input");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+
+    let output = run(&["list", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    let mut expected = b"0\tseq\xff\t0\t".to_vec();
+    expected.extend_from_slice(record.len().to_string().as_bytes());
+    expected.push(b'\n');
+    assert_eq!(output.stdout, expected);
+
+    let archive_arg = archive.as_os_str().to_os_string();
+    let raw_name = OsString::from_vec(b"seq\xff".to_vec());
+    let output = run_os(&[
+        OsString::from("extract"),
+        OsString::from("--record"),
+        raw_name.clone(),
+        OsString::from("--stdout"),
+        archive_arg.clone(),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, record);
+
+    let output = run(&[
+        "extract",
+        "--ordinal",
+        "0",
+        "--stdout",
+        archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, record);
+
+    let output = run_os(&[
+        OsString::from("extract"),
+        OsString::from("--record"),
+        raw_name.clone(),
+        OsString::from("--ordinal"),
+        OsString::from("0"),
+        OsString::from("--stdout"),
+        archive_arg.clone(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = run_os(&[
+        OsString::from("extract"),
+        OsString::from("--record"),
+        raw_name,
+        OsString::from("-o"),
+        OsString::from("out"),
+        OsString::from("--stdout"),
+        archive_arg.clone(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let missing = dir.path().join("missing.out");
+    let output = run_os(&[
+        OsString::from("extract"),
+        OsString::from("--record"),
+        OsString::from_vec(b"seq\xfe".to_vec()),
+        OsString::from("-o"),
+        missing.as_os_str().to_os_string(),
+        archive_arg,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!missing.exists());
+}
+
+#[test]
+fn cli_extract_duplicate_name_selects_first_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("dup.fa");
+    let archive = dir.path().join("dup.hlx");
+    let content = b">dup\nAA\n>dup\nCC\n";
+    fs::write(&input, content).expect("write input");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+
+    let output = run(&["list", archive.to_str().expect("path")]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("list output"),
+        "0\tdup\t0\t8\n1\tdup\t8\t8\n"
+    );
+
+    let output = run(&[
+        "extract",
+        "--record",
+        "dup",
+        "--stdout",
+        archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b">dup\nAA\n");
+
+    let output = run(&[
+        "extract",
+        "--ordinal",
+        "1",
+        "--stdout",
+        archive.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b">dup\nCC\n");
 }
 
 #[test]

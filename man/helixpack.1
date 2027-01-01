@@ -40,7 +40,8 @@ Verify every block checksum, the footer digest, and the record index.
 .TP
 .B list
 .I IN
-Print record ordinal, name, source offset, and source length as tab-separated lines.
+Print record ordinal, raw name bytes, source offset, and source length as TAB-separated
+LF-terminated lines. Name bytes are not escaped.
 .TP
 .B info
 .RB [ \-\-json ]
@@ -56,6 +57,10 @@ output files atomically when using
 .BR \-o ,
 and writes nothing on error when using
 .BR \-\-stdout .
+On Unix/Linux,
+.B \-\-record
+accepts raw name bytes, including non-UTF-8 names; other platforms require valid UTF-8.
+Duplicate names select the first matching record in index order.
 .SH OPTIONS
 .TP
 .BR \-t ", " \-\-threads " N"
@@ -94,15 +99,19 @@ Print help.
 .BR \-V ", " \-\-version
 Print version.
 .SH LIMITS
+Archive metadata, meaning the block table plus the record index, is capped at 64 MiB.
+Compression caps FASTA/FASTQ input lines at 8 MiB and FASTQ records at 64 MiB.
+Malformed metadata, oversized lines or records, and allocation failures return nonzero typed errors
+instead of aborting.
 Compression is the only threaded command path. Decompression, verification, and extraction are
 sequential. Threaded compression flushes pending blocks at the thread count or 64 MiB of raw input,
 whichever comes first, and writes blocks in input order.
 .B helixpack
 accepts FASTA, FASTQ, and arbitrary byte streams only. FASTR and .genz archives are unsupported.
 There is no encryption, code signing, notarization, incremental append, or repair command.
-A failed write to a path leaves no partial destination and preserves an existing regular destination
-file. Archives are never modified in place. Recovery means restoring from the original input or a
-verified copy.
+A failed write to a path removes its temporary file, leaves no partial destination, and preserves an
+existing regular destination file. Archives are never modified in place. Recovery means restoring
+from the original input or a verified copy.
 .SH EXIT STATUS
 .TP
 .B 0

@@ -25,6 +25,24 @@ jobs:
             exit 1
           fi
 
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: ./scripts/check-docs.sh
+      - run: ./scripts/check-notices.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: THIRD_PARTY_NOTICES
+
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -63,7 +81,7 @@ jobs:
       - run: FUZZ_SECONDS=300 ./scripts/check-fuzz.sh
 
   reproducibility:
-    needs: [version, sbom]
+    needs: [version, check, sbom]
     strategy:
       fail-fast: false
       matrix:
@@ -89,7 +107,7 @@ jobs:
       - run: ./scripts/check-reproducibility.sh ${{ matrix.target }}
 
   build:
-    needs: [version, deny, sbom, fuzz]
+    needs: [version, check, deny, sbom, fuzz]
     strategy:
       fail-fast: false
       matrix:
@@ -121,6 +139,10 @@ jobs:
       - run: ./scripts/fetch-fastq.sh
       - run: ./scripts/roundtrip-corpus.sh
       - run: ./scripts/check-determinism.sh
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: ./scripts/check-hostile.sh
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: ./scripts/check-bench.sh
       - env:
           TZ: UTC
           LC_ALL: C
@@ -143,7 +165,7 @@ jobs:
           mkdir -p "$stage"
           cp target/${{ matrix.target }}/release/helixpack "$stage/"
           cp target/${{ matrix.target }}/release/libhelixpack.a "$stage/"
-          cp README.md LICENSE include/helixpack.h sbom/helixpack.spdx.json "$stage/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES include/helixpack.h sbom/helixpack.spdx.json "$stage/"
           cp include/README.md "$stage/C-ABI.md"
           cp man/helixpack.1 "$stage/"
           cp completions/helixpack.bash completions/_helixpack completions/helixpack.fish "$stage/"
@@ -178,6 +200,7 @@ jobs:
             test -f "$archive.sha256"
           done
           test -f helixpack.spdx.json
+          test -f THIRD_PARTY_NOTICES
       - uses: actions/attest@v4
         with:
           subject-path: |
@@ -187,6 +210,7 @@ jobs:
             release/helixpack-linux-aarch64.tar.gz.sha256
             release/SHA256SUMS
             release/helixpack.spdx.json
+            release/THIRD_PARTY_NOTICES
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets
@@ -197,6 +221,7 @@ jobs:
             release/helixpack-linux-aarch64.tar.gz.sha256
             release/SHA256SUMS
             release/helixpack.spdx.json
+            release/THIRD_PARTY_NOTICES
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -221,6 +246,7 @@ jobs:
             test -f "$archive.sha256"
           done
           test -f helixpack.spdx.json
+          test -f THIRD_PARTY_NOTICES
           cd ..
           ./scripts/verify-release.sh artifacts/helixpack-*.tar.gz
       - env:
@@ -238,6 +264,7 @@ jobs:
             artifacts/helixpack-linux-aarch64.tar.gz.sha256
             artifacts/SHA256SUMS
             artifacts/helixpack.spdx.json
+            artifacts/THIRD_PARTY_NOTICES
           )
           gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
       - env:
@@ -252,6 +279,7 @@ jobs:
             helixpack-linux-aarch64.tar.gz.sha256
             SHA256SUMS
             helixpack.spdx.json
+            THIRD_PARTY_NOTICES
           )
           expected="$(printf '%s\n' "${expected_assets[@]}" | LC_ALL=C sort)"
           actual="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | LC_ALL=C sort)"

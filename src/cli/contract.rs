@@ -23,7 +23,7 @@ impl CommandKind {
 }
 
 pub(crate) enum ExtractTarget<'a> {
-    Name(&'a str),
+    Name(&'a [u8]),
     Ordinal(u64),
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn extract_destination(
 }
 
 pub(crate) fn extract_target(
-    record: Option<&str>,
+    record: Option<&[u8]>,
     ordinal: Option<u64>,
 ) -> Result<ExtractTarget<'_>, Error> {
     match (record, ordinal) {

@@ -5,6 +5,7 @@
 !/Cargo.lock
 !/LICENSE
 !/README.md
+!/THIRD_PARTY_NOTICES
 !/deny.toml
 !/.pre-commit-config.yaml
 !src/
@@ -31,3 +32,5 @@
 !/fuzz/Cargo.lock
 !/fuzz/fuzz_targets/
 !/fuzz/fuzz_targets/**
+!/fuzz/seeds/
+!/fuzz/seeds/**

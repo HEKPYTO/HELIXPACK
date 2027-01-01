@@ -1,5 +1,7 @@
-use crate::error::Error;
-use crate::format::encode_varint;
+use crate::error::{
+    Error, allocation_error, try_extend_from_slice, try_push_byte, try_reserve_exact,
+};
+use crate::format::try_encode_varint;
 
 use super::{
     BasePacker, Emitter, OP_HEADER, OP_SEQ_RUN, SequenceReader, TERM_CRLF, TERM_LF, TERM_NONE,
@@ -7,11 +9,12 @@ use super::{
     to_usize, validate_sequence_streams,
 };
 
-pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
+pub(super) fn encode(raw: &[u8]) -> Result<Vec<u8>, Error> {
     let (t_count, u_count) = count_rna_markers(raw);
     let alphabet = if u_count > t_count { 1u8 } else { 0u8 };
 
     let mut seq_stream = Vec::new();
+    try_reserve_exact(&mut seq_stream, raw.len().div_ceil(4))?;
     let mut exceptions = Vec::new();
     let mut fmt_stream = Vec::new();
     let mut packer = BasePacker::new();
@@ -23,10 +26,10 @@ pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
         let line_end = find_line_end(raw, position);
         let line = &raw[position..line_end];
         if line.first() == Some(&b'>') {
-            flush_run(&mut fmt_stream, &mut run);
-            fmt_stream.push(OP_HEADER);
-            encode_varint(line.len() as u64, &mut fmt_stream);
-            fmt_stream.extend_from_slice(line);
+            flush_run(&mut fmt_stream, &mut run)?;
+            try_push_byte(&mut fmt_stream, OP_HEADER)?;
+            try_encode_varint(line.len() as u64, &mut fmt_stream)?;
+            try_extend_from_slice(&mut fmt_stream, line)?;
         } else {
             let (content_len, term) = split_terminator(line);
             let content = &line[..content_len];
@@ -36,7 +39,7 @@ pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
             {
                 active.repeat += 1;
             } else {
-                flush_run(&mut fmt_stream, &mut run);
+                flush_run(&mut fmt_stream, &mut run)?;
                 run = Some(SeqRun {
                     content_len,
                     term,
@@ -48,27 +51,36 @@ pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
                     packer.push(code, &mut seq_stream);
                     pending_delta += 1;
                 } else {
-                    encode_varint(pending_delta, &mut exceptions);
-                    exceptions.push(byte);
+                    try_encode_varint(pending_delta, &mut exceptions)?;
+                    try_push_byte(&mut exceptions, byte)?;
                     pending_delta = 0;
                 }
             }
         }
         position = line_end;
     }
-    flush_run(&mut fmt_stream, &mut run);
+    flush_run(&mut fmt_stream, &mut run)?;
     packer.finish(&mut seq_stream);
+    if packer.failed() {
+        return Err(allocation_error());
+    }
 
-    let mut payload =
-        Vec::with_capacity(seq_stream.len() + exceptions.len() + fmt_stream.len() + 24);
-    payload.push(alphabet);
-    encode_varint(seq_stream.len() as u64, &mut payload);
-    encode_varint(exceptions.len() as u64, &mut payload);
-    encode_varint(fmt_stream.len() as u64, &mut payload);
-    payload.extend_from_slice(&seq_stream);
-    payload.extend_from_slice(&exceptions);
-    payload.extend_from_slice(&fmt_stream);
-    payload
+    let total = seq_stream
+        .len()
+        .checked_add(exceptions.len())
+        .and_then(|value| value.checked_add(fmt_stream.len()))
+        .and_then(|value| value.checked_add(24))
+        .ok_or_else(allocation_error)?;
+    let mut payload = Vec::new();
+    try_reserve_exact(&mut payload, total)?;
+    try_push_byte(&mut payload, alphabet)?;
+    try_encode_varint(seq_stream.len() as u64, &mut payload)?;
+    try_encode_varint(exceptions.len() as u64, &mut payload)?;
+    try_encode_varint(fmt_stream.len() as u64, &mut payload)?;
+    try_extend_from_slice(&mut payload, &seq_stream)?;
+    try_extend_from_slice(&mut payload, &exceptions)?;
+    try_extend_from_slice(&mut payload, &fmt_stream)?;
+    Ok(payload)
 }
 
 pub(super) fn decode_stream(
@@ -310,11 +322,12 @@ fn count_rna_markers(raw: &[u8]) -> (u64, u64) {
     (t_count, u_count)
 }
 
-fn flush_run(fmt_stream: &mut Vec<u8>, run: &mut Option<SeqRun>) {
+fn flush_run(fmt_stream: &mut Vec<u8>, run: &mut Option<SeqRun>) -> Result<(), Error> {
     if let Some(active) = run.take() {
-        fmt_stream.push(OP_SEQ_RUN);
-        encode_varint(active.content_len as u64, fmt_stream);
-        fmt_stream.push(active.term);
-        encode_varint(active.repeat, fmt_stream);
+        try_push_byte(fmt_stream, OP_SEQ_RUN)?;
+        try_encode_varint(active.content_len as u64, fmt_stream)?;
+        try_push_byte(fmt_stream, active.term)?;
+        try_encode_varint(active.repeat, fmt_stream)?;
     }
+    Ok(())
 }

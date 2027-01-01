@@ -1,8 +1,8 @@
 # scripts
 
 All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
-`target/debug/helixpack`, except `check-bench.sh` and `bench.sh`, which default to
-`target/release/helixpack`. `HELIXPACK_BIN` overrides the binary path.
+`target/debug/helixpack`, except `check-bench.sh`, `bench.sh`, and `check-hostile.sh`, which build
+and use `target/release/helixpack`. `HELIXPACK_BIN` overrides the binary path where supported.
 
 - `fetch-ecoli.sh`: downloads the pinned NC_000913.3 FASTA into `target/test-data/NC_000913.3.fa`,
   verifies its SHA-256 with `sha256sum` or `shasum -a 256`, skips the download when the verified
@@ -21,13 +21,15 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
 - `check-reproducibility.sh [TARGET]`: builds the release binary and static library twice in
   separate temporary target directories with normalized environment and flags (`LC_ALL=C`,
   `TZ=UTC`, `SOURCE_DATE_EPOCH=0`, `CARGO_INCREMENTAL=0`, and `RUSTFLAGS` with debug info disabled
-  and repository paths remapped). It stages both builds
-  with the same SBOM from `sbom/helixpack.spdx.json`, `HELIXPACK_SBOM`, or `cargo sbom` when
-  available, packages both with `package-release.sh`, and fails when the archives differ.
+  and repository paths remapped). It stages both builds with the same SBOM from
+  `sbom/helixpack.spdx.json`, `HELIXPACK_SBOM`, or `cargo sbom` when available and with
+  `THIRD_PARTY_NOTICES`, packages both with `package-release.sh`, and fails when the archives
+  differ.
 - `verify-release.sh ARCHIVE...`: validates checksums against each archive `.sha256` sidecar when
   present and the directory `SHA256SUMS` when present, extracts each archive, and checks the single
-  `helixpack-<target>/` top-level directory, required file layout, executable binary, and absence
-  of extra members. For the archive matching the host platform it also checks `helixpack --version`
+  `helixpack-<target>/` top-level directory, required file layout including `THIRD_PARTY_NOTICES`,
+  executable binary, and absence of extra members. For the archive matching the host platform it
+  also checks `helixpack --version`
   against the Cargo package version, runs `roundtrip-corpus.sh` with the extracted binary, and
   checks corrupt and truncated archives fail `test` and `decompress`, leave no partial output or
   temporary files, and preserve an existing destination file byte for byte.
@@ -62,11 +64,27 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
   or decompress time regresses by more than 5 percent on the matching baseline CPU. It uses the same
   portable CPU, timing, and SHA-256 detection as `bench.sh`, and CI runs it only on the Linux x86-64
   runner.
-- `check-fuzz.sh`: seeds local fuzz corpora from the golden vectors and runs the container parser,
-  block decoder, record index, CLI argument, and archive writer fuzz targets for `FUZZ_SECONDS` per
-  target (default 10).
+- `check-fuzz.sh`: copies the versioned seeds under `fuzz/seeds` into local fuzz corpora and runs
+  the container parser, block decoder, record index, CLI argument, and archive writer fuzz targets
+  for `FUZZ_SECONDS` per target (default 10).
 - `check-c-abi.sh`: builds the release static library, compiles the C smoke test against
   `include/helixpack.h`, and runs open, list, extract, and close against the golden FASTA archive.
+- `generate-notices.sh [OUTPUT]`: uses `cargo metadata --locked --filter-platform` unioned across
+  `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, excluding `helixpack`, to write
+  deterministic third-party notices to `OUTPUT` (default `THIRD_PARTY_NOTICES`). Each package entry
+  lists name, version, license expression, repository, and sorted unique license files from its
+  crate root concatenated in order. It fails on metadata failure, missing unpacked registry sources,
+  or a package with neither license files nor a license expression.
+- `check-notices.sh`: requires `cargo`, `jq`, and unpacked locked registry sources; regenerates
+  `THIRD_PARTY_NOTICES` to a temporary file and fails when the tracked file is missing or stale,
+  showing a diff when stale.
+- `check-docs.sh`: checks relative Markdown links in tracked `README.md` files and fails on broken
+  targets. External URLs and absolute URLs are skipped; no repository policy checks are performed.
+- `check-hostile.sh`: requires Linux, builds the release binary, and runs low-memory hostile checks
+  with a 60 MB address-space limit. It checks that a sparse oversized-metadata archive and a
+  100 MiB sparse FASTA line fail with exit 1 and typed resource-limit errors rather than panicking or
+  aborting, leave no partial output or temporary files, preserve an existing destination, and that a
+  small archive still roundtrips.
 
 ## Supported platforms
 
@@ -89,42 +107,51 @@ All scripts are bash with `set -euo pipefail`. Scripts that run `helixpack` use
   `./scripts/fetch-fastq.sh`, `./scripts/roundtrip-corpus.sh`, and
   `./scripts/check-determinism.sh`, followed by a release-binary smoke test for `--version`,
   compress, test, and decompress with byte comparison. The Linux x86-64 entry also runs
+  `./scripts/check-docs.sh`, `./scripts/check-notices.sh`, `./scripts/check-hostile.sh`, and
   `./scripts/check-bench.sh`.
 
 [fuzz.yml](../.github/workflows/fuzz.yml) runs on a daily schedule and manual dispatch. It runs
 `FUZZ_SECONDS=300 ./scripts/check-fuzz.sh`, which runs each fuzz target for 300 seconds. The workflow
-caches the fuzz corpus and uploads fuzz artifacts when a run fails.
+caches `fuzz/corpus` and uploads corpus and crash artifacts on every run.
+
+Public CI and release workflows do not run formal helper models or perform an external security
+audit, and do not directly compare archive files across the two Linux targets; both targets run the
+same pinned archive-byte tests.
 
 ## Release workflow
 
 [release-build.yml](../.github/workflows/release-build.yml) runs on `v*` tags and manual dispatch.
 On a tag push, the `version` job checks that the tag equals `v` plus the Cargo package version. The
-release jobs pin Rust 1.88.0.
+version, check, SBOM, reproducibility, and build jobs use Rust 1.88.0; the fuzz job uses nightly.
 
 The workflow runs these jobs:
 
+- `check` pins Rust 1.88.0 with rustfmt and Clippy, runs `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, `./scripts/check-docs.sh`, and
+  `./scripts/check-notices.sh`, and uploads `THIRD_PARTY_NOTICES` as the `notices` artifact.
 - `deny` runs `cargo deny check`.
 - `sbom` uses cargo-sbom 0.10.0 to generate `helixpack.spdx.json` in SPDX 2.3 JSON format.
 - `fuzz` runs `FUZZ_SECONDS=300 ./scripts/check-fuzz.sh`, which runs each fuzz target for 300 seconds.
-- `reproducibility` runs across both supported Linux targets on their native runners. It downloads
-  the SBOM artifact and runs `./scripts/check-reproducibility.sh` for the runner target, which
-  builds twice in separate target directories with normalized environment and flags, packages both
-  with `./scripts/package-release.sh`, and compares the archive bytes.
+- `reproducibility` runs across both supported Linux targets on their native runners after `check`.
+  It downloads the SBOM artifact and runs `./scripts/check-reproducibility.sh` for the runner
+  target, which builds twice in separate target directories with normalized environment and flags,
+  stages `THIRD_PARTY_NOTICES`, packages both with `./scripts/package-release.sh`, and compares the
+  archive bytes.
 - `build` runs across both supported Linux targets on their native runners. Each target checks that
   the runner host triple matches the matrix target, then runs `cargo test --locked`,
   `cargo build --locked`, and `./scripts/check-c-abi.sh` under normal flags, fetches both pinned
   datasets, and runs `./scripts/roundtrip-corpus.sh` and `./scripts/check-determinism.sh`. The
+  Linux x86-64 target also runs `./scripts/check-hostile.sh` and `./scripts/check-bench.sh`. The
   release build then uses the same normalized environment and flags as
   `./scripts/check-reproducibility.sh` (`TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
   `CARGO_INCREMENTAL=0`, `COPYFILE_DISABLE=1`, and `RUSTFLAGS` with debug info disabled and
-  repository paths remapped), stages the release,
-  packages it with `./scripts/package-release.sh`, and verifies it with
-  `./scripts/verify-release.sh`.
-- `attest` downloads the build artifacts and SBOM, combines the per-archive checksum files into a
-  sorted `SHA256SUMS`, verifies local checksums, and creates signed provenance attestations with
-  `actions/attest@v4` for both archives, both `.sha256` files, `SHA256SUMS`, and
-  `helixpack.spdx.json` using `contents: read`, `id-token: write`, and `attestations: write`
-  permissions. It uploads those six files as the `release-assets` artifact.
+  repository paths remapped), stages the release including `THIRD_PARTY_NOTICES`, packages it with
+  `./scripts/package-release.sh`, and verifies it with `./scripts/verify-release.sh`.
+- `attest` downloads the build artifacts, SBOM, and notices, combines the per-archive checksum files
+  into a sorted `SHA256SUMS`, verifies local checksums, and creates signed provenance attestations
+  with `actions/attest@v4` for both archives, both `.sha256` files, `SHA256SUMS`,
+  `helixpack.spdx.json`, and `THIRD_PARTY_NOTICES` using `contents: read`, `id-token: write`, and
+  `attestations: write` permissions. It uploads those seven files as the `release-assets` artifact.
 
 Each target archive is named `helixpack-<platform>.tar.gz` and contains a
 `helixpack-<target>/` directory with:
@@ -138,6 +165,7 @@ Each target archive is named `helixpack-<platform>.tar.gz` and contains a
 - `helixpack.spdx.json`
 - `README.md`
 - `LICENSE`
+- `THIRD_PARTY_NOTICES`
 
 Packaging normalizes archive entry timestamps, ownership, and permissions, sorts entries, uses
 ustar headers, and removes gzip header timestamps and names with `gzip -n -9`. The packaging script
@@ -149,8 +177,8 @@ no partial output and preserve an existing destination file.
 On tag pushes, the `publish` job downloads the `release-assets` artifact, verifies local checksums
 and archives, creates the release only if it is absent with
 `--title "HelixPack $GITHUB_REF_NAME" --generate-notes`, and uploads both archives, their
-`.sha256` files, `SHA256SUMS`, and `helixpack.spdx.json`. It then checks the release asset list,
-downloads the release assets, verifies
+`.sha256` files, `SHA256SUMS`, `helixpack.spdx.json`, and `THIRD_PARTY_NOTICES`. It then checks the
+release asset list, downloads the release assets, verifies
 the downloaded combined and per-archive checksums, runs `./scripts/verify-release.sh`, and verifies
 an attestation for every published asset with `gh attestation verify`. The release body is supplied
 by the approved release process when the release is created beforehand. On manual dispatch, the

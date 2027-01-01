@@ -19,6 +19,8 @@ pub(super) const TERM_NONE: u8 = 0;
 pub(super) const TERM_LF: u8 = 1;
 pub(super) const TERM_CRLF: u8 = 2;
 
+pub(super) const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
 pub fn validate_codec_id(codec_id: u32, kind: ContentKind) -> Result<(), Error> {
     match (kind, codec_id) {
         (_, CODEC_RAW) => Ok(()),
@@ -51,15 +53,46 @@ pub fn decode_block<'a>(
     raw_len: u64,
     block_index: u64,
 ) -> Result<Cow<'a, [u8]>, Error> {
+    if codec_id == CODEC_RAW {
+        if stored.len() as u64 != raw_len {
+            return Err(block_error(block_index, "raw block length mismatch"));
+        }
+        return Ok(Cow::Borrowed(stored));
+    }
+    match codec_id {
+        CODEC_FASTA_STREAM_V1 | CODEC_FASTQ_STREAM_V1 => {
+            let mut out = Vec::new();
+            decode_block_to(codec_id, stored, raw_len, block_index, &mut |chunk| {
+                out.try_reserve(chunk.len())
+                    .map_err(|_| block_error(block_index, "decoded length overflow"))?;
+                out.extend_from_slice(chunk);
+                Ok(())
+            })?;
+            Ok(Cow::Owned(out))
+        }
+        other => Err(Error::UnsupportedCodec(other)),
+    }
+}
+
+pub(crate) fn decode_block_to(
+    codec_id: u32,
+    stored: &[u8],
+    raw_len: u64,
+    block_index: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     match codec_id {
         CODEC_RAW => {
             if stored.len() as u64 != raw_len {
                 return Err(block_error(block_index, "raw block length mismatch"));
             }
-            Ok(Cow::Borrowed(stored))
+            for chunk in stored.chunks(STREAM_CHUNK_SIZE) {
+                sink(chunk)?;
+            }
+            Ok(())
         }
-        CODEC_FASTA_STREAM_V1 => Ok(Cow::Owned(fasta::decode(stored, raw_len, block_index)?)),
-        CODEC_FASTQ_STREAM_V1 => Ok(Cow::Owned(fastq::decode(stored, raw_len, block_index)?)),
+        CODEC_FASTA_STREAM_V1 => fasta::decode_stream(stored, raw_len, block_index, sink),
+        CODEC_FASTQ_STREAM_V1 => fastq::decode_stream(stored, raw_len, block_index, sink),
         other => Err(Error::UnsupportedCodec(other)),
     }
 }
@@ -173,6 +206,9 @@ pub(super) fn parse_exceptions(
         if canonical_code(alphabet, byte).is_some() {
             return Err(block_error(block_index, "exception byte is canonical"));
         }
+        if byte == b'\n' {
+            return Err(block_error(block_index, "line break in sequence content"));
+        }
         let position = match entries.last() {
             Some(previous) => previous
                 .position
@@ -184,6 +220,9 @@ pub(super) fn parse_exceptions(
         if position >= total_content {
             return Err(block_error(block_index, "exception position out of range"));
         }
+        entries
+            .try_reserve(1)
+            .map_err(|_| block_error(block_index, "exception allocation failed"))?;
         entries.push(ExceptionEntry { position, byte });
     }
     Ok(entries)
@@ -220,6 +259,102 @@ pub(super) fn validate_sequence_streams(
         }
     }
     Ok(canonical_count)
+}
+
+pub(super) struct Emitter<'a> {
+    sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
+    buffer: Vec<u8>,
+    total: u64,
+    limit: u64,
+    block_index: u64,
+}
+
+impl<'a> Emitter<'a> {
+    pub(super) fn new(
+        sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
+        limit: u64,
+        block_index: u64,
+    ) -> Result<Self, Error> {
+        if limit > isize::MAX as u64 {
+            return Err(block_error(block_index, "decoded length overflow"));
+        }
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(STREAM_CHUNK_SIZE)
+            .map_err(|_| block_error(block_index, "decoded buffer allocation failed"))?;
+        Ok(Emitter {
+            sink,
+            buffer,
+            total: 0,
+            limit,
+            block_index,
+        })
+    }
+
+    fn account(&mut self, len: u64) -> Result<(), Error> {
+        let next = self
+            .total
+            .checked_add(len)
+            .ok_or_else(|| block_error(self.block_index, "decoded length overflow"))?;
+        if next > self.limit {
+            return Err(block_error(self.block_index, "decoded length mismatch"));
+        }
+        self.total = next;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if !self.buffer.is_empty() {
+            (self.sink)(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_byte(&mut self, byte: u8) -> Result<(), Error> {
+        self.account(1)?;
+        if self.buffer.len() == STREAM_CHUNK_SIZE {
+            self.flush()?;
+        }
+        self.buffer.push(byte);
+        Ok(())
+    }
+
+    pub(super) fn push_slice(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.account(bytes.len() as u64)?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let space = STREAM_CHUNK_SIZE - self.buffer.len();
+            let take = space.min(rest.len());
+            self.buffer.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.buffer.len() == STREAM_CHUNK_SIZE {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_terminator(&mut self, term: u8) -> Result<(), Error> {
+        match term {
+            TERM_LF => self.push_byte(b'\n'),
+            TERM_CRLF => {
+                self.push_byte(b'\r')?;
+                self.push_byte(b'\n')
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), Error> {
+        if self.total != self.limit {
+            return Err(block_error(self.block_index, "decoded length mismatch"));
+        }
+        self.flush()
+    }
 }
 
 pub(super) struct SequenceReader<'a> {

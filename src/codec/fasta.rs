@@ -2,9 +2,9 @@ use crate::error::Error;
 use crate::format::encode_varint;
 
 use super::{
-    BasePacker, OP_HEADER, OP_SEQ_RUN, SequenceReader, TERM_CRLF, TERM_LF, TERM_NONE, block_error,
-    canonical_code, find_line_end, parse_exceptions, read_varint, split_terminator, to_usize,
-    validate_sequence_streams,
+    BasePacker, Emitter, OP_HEADER, OP_SEQ_RUN, SequenceReader, TERM_CRLF, TERM_LF, TERM_NONE,
+    block_error, canonical_code, find_line_end, parse_exceptions, read_varint, split_terminator,
+    to_usize, validate_sequence_streams,
 };
 
 pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
@@ -71,7 +71,12 @@ pub(super) fn encode(raw: &[u8]) -> Vec<u8> {
     payload
 }
 
-pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Vec<u8>, Error> {
+pub(super) fn decode_stream(
+    stored: &[u8],
+    raw_len: u64,
+    block_index: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let first = stored
         .first()
         .copied()
@@ -112,11 +117,7 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
         exceptions.len() as u64,
         block_index,
     )?;
-
-    let raw_capacity = to_usize(raw_len, block_index)?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(raw_capacity)
-        .map_err(|_| block_error(block_index, "decoded length overflow"))?;
+    let mut emitter = Emitter::new(sink, raw_len, block_index)?;
     let mut fmt_cursor = 0usize;
     let mut content_index = 0u64;
     let mut sequence = SequenceReader::new(seq_stream, &exceptions, alphabet, block_index);
@@ -133,7 +134,7 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
                 let literal = fmt_stream
                     .get(fmt_cursor..end)
                     .ok_or_else(|| block_error(block_index, "header extends past stream"))?;
-                out.extend_from_slice(literal);
+                emitter.push_slice(literal)?;
                 fmt_cursor = end;
             }
             OP_SEQ_RUN => {
@@ -149,16 +150,27 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
                 let content_len = to_usize(content_len, block_index)?;
                 let repeat = to_usize(repeat, block_index)?;
                 for _ in 0..repeat {
-                    for _ in 0..content_len {
-                        let byte = sequence.next_byte(content_index)?;
-                        out.push(byte);
-                        content_index += 1;
+                    if content_len > 0 {
+                        let first = sequence.next_byte(content_index)?;
+                        content_index = content_index
+                            .checked_add(1)
+                            .ok_or_else(|| block_error(block_index, "content index overflow"))?;
+                        if first == b'>' {
+                            return Err(block_error(
+                                block_index,
+                                "sequence line starts with header marker",
+                            ));
+                        }
+                        emitter.push_byte(first)?;
+                        for _ in 1..content_len {
+                            let byte = sequence.next_byte(content_index)?;
+                            content_index = content_index.checked_add(1).ok_or_else(|| {
+                                block_error(block_index, "content index overflow")
+                            })?;
+                            emitter.push_byte(byte)?;
+                        }
                     }
-                    match term {
-                        TERM_LF => out.push(b'\n'),
-                        TERM_CRLF => out.extend_from_slice(b"\r\n"),
-                        _ => {}
-                    }
+                    emitter.push_terminator(term)?;
                 }
             }
             _ => return Err(block_error(block_index, "invalid formatting opcode")),
@@ -170,10 +182,7 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
     {
         return Err(block_error(block_index, "stream consumption mismatch"));
     }
-    if out.len() as u64 != raw_len {
-        return Err(block_error(block_index, "decoded length mismatch"));
-    }
-    Ok(out)
+    emitter.finish()
 }
 
 struct SeqRun {
@@ -212,6 +221,18 @@ fn validate_formatting(
                     .ok_or_else(|| block_error(block_index, "header extends past stream"))?;
                 if literal.first() != Some(&b'>') {
                     return Err(block_error(block_index, "header literal must start with >"));
+                }
+                match literal.iter().position(|&byte| byte == b'\n') {
+                    Some(position) if position != literal.len() - 1 => {
+                        return Err(block_error(
+                            block_index,
+                            "header literal contains embedded line break",
+                        ));
+                    }
+                    None if end != fmt_stream.len() => {
+                        return Err(block_error(block_index, "unterminated header is not final"));
+                    }
+                    _ => {}
                 }
                 raw_total = raw_total
                     .checked_add(literal_len)

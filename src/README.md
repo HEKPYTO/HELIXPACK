@@ -1,6 +1,9 @@
 # Source layout
 
-The crate exposes a library and a `helixpack` binary.
+`Cargo.toml` defines the `helixpack` library with `rlib` and `staticlib` crate types, plus the
+`helixpack` binary. [lib.rs](lib.rs) is the library root and [main.rs](main.rs) delegates to the CLI.
+[ffi.rs](ffi.rs) exports the C ABI for [include/helixpack.h](../include/helixpack.h) and
+`libhelixpack.a`.
 
 | Module | Responsibility |
 |---|---|
@@ -8,8 +11,24 @@ The crate exposes a library and a `helixpack` binary.
 | [codec](codec/README.md) | raw, FASTA stream, and FASTQ stream block codecs |
 | [archive](archive/README.md) | writer, reader, verifier, record access |
 | [cli](cli/README.md) | command line parsing, atomic file output, exit codes |
-| [ffi](ffi.rs) | C ABI for open, list, extract, and close |
+| [ffi](ffi.rs) | C ABI for open, list, extract, and close with mutex-serialized access and owned list snapshots |
 | [error](error/README.md) | typed errors and exit code mapping |
 
-`src/lib.rs` wires the modules and denies unsafe code outside the FFI module, and denies panic,
-unwrap, and expect in library code. `src/main.rs` delegates to the CLI entry point.
+`lib.rs` wires the modules and denies unsafe code outside the FFI module, and denies panic, unwrap,
+and expect in library code. `main.rs` delegates to the CLI entry point.
+
+## Dependencies
+
+Runtime crates:
+
+| Crate | Use |
+|---|---|
+| `blake3` | BLAKE3 footer digest of the original stream |
+| `crc32c` | CRC32C checksums for blocks and metadata |
+| `clap` | Command-line argument parsing |
+
+Tests use `serde_json` to validate JSON output and `tempfile` to create isolated test directories.
+These two crates are development dependencies only.
+
+HelixPack requires Rust 1.88 or newer with Cargo. It is CPU only and needs no Python or JavaScript
+runtime.

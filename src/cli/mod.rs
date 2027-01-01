@@ -72,6 +72,10 @@ where
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    let tolerate_broken_pipe = matches!(
+        &cli.command,
+        Command::Test { .. } | Command::List { .. } | Command::Info { .. }
+    );
     let result = match cli.command {
         Command::Compress {
             threads,
@@ -92,7 +96,9 @@ pub fn run() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Error::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(Error::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe && tolerate_broken_pipe => {
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("helixpack: {err}");
             ExitCode::from(err.exit_code())
@@ -252,11 +258,38 @@ fn info_archive(input: PathBuf, json: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn create_temp(path: &Path) -> Result<(PathBuf, File), Error> {
-    let parent = match path.parent() {
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
+    }
+}
+
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_temp(path: &Path) -> Result<(TempGuard, File), Error> {
+    let parent = parent_dir(path);
     let file_name = path
         .file_name()
         .map(|name| name.to_os_string())
@@ -275,7 +308,15 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), Error> {
             .create_new(true)
             .open(&temp_path)
         {
-            Ok(file) => return Ok((temp_path, file)),
+            Ok(file) => {
+                return Ok((
+                    TempGuard {
+                        path: temp_path,
+                        armed: true,
+                    },
+                    file,
+                ));
+            }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(Error::Io(err)),
         }
@@ -286,32 +327,54 @@ fn create_temp(path: &Path) -> Result<(PathBuf, File), Error> {
     )))
 }
 
+fn write_direct<T>(
+    path: &Path,
+    action: impl FnOnce(&mut File) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    let value = action(&mut file)?;
+    let _ = file.sync_all();
+    Ok(value)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Ok(dir) = File::open(parent_dir(path)) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
 fn write_atomic<T>(
     path: &Path,
     action: impl FnOnce(&mut File) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let (temp_path, mut file) = create_temp(path)?;
-    let result = action(&mut file);
-    match result {
-        Ok(value) => {
-            if let Err(err) = file.sync_all() {
-                drop(file);
-                let _ = fs::remove_file(&temp_path);
-                return Err(Error::Io(err));
-            }
-            drop(file);
-            if let Err(err) = fs::rename(&temp_path, path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(Error::Io(err));
-            }
-            Ok(value)
+    let permissions = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(Error::Io(io::Error::other("output path is a directory")));
         }
-        Err(err) => {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            Err(err)
-        }
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        Ok(_) => return write_direct(path, action),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(Error::Io(err)),
+    };
+    let (mut guard, mut file) = create_temp(path)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
     }
+    let value = action(&mut file)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(guard.path(), path)?;
+    guard.disarm();
+    sync_parent_dir(path);
+    Ok(value)
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -188,16 +187,22 @@ impl Archive {
         for index in 0..self.entries.len() {
             let entry = self.entries[index];
             let stored = self.read_stored(index)?;
-            let decoded = decode_checked(&entry, &stored, index as u64)?;
-            if decoded.len() as u64 != entry.raw_len {
+            let mut block_bytes = 0u64;
+            decode_checked_to(&entry, &stored, index as u64, &mut |chunk| {
+                block_bytes = block_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(Error::InvalidLayout("length overflow"))?;
+                hasher.update(chunk);
+                if let Some(scanner) = scanner.as_mut() {
+                    scanner.feed(chunk);
+                }
+                Ok(())
+            })?;
+            if block_bytes != entry.raw_len {
                 return Err(Error::CorruptBlock {
                     block: index as u64,
                     reason: "decoded length mismatch",
                 });
-            }
-            hasher.update(&decoded);
-            if let Some(scanner) = scanner.as_mut() {
-                scanner.feed(&decoded);
             }
             total = total
                 .checked_add(entry.raw_len)
@@ -247,7 +252,9 @@ impl Archive {
             .ok_or(Error::InvalidLayout("record bounds overflow"))?;
         let capacity = usize::try_from(record.source_len)
             .map_err(|_| Error::InvalidLayout("record too large"))?;
-        let mut out = Vec::with_capacity(capacity);
+        let mut out = Vec::new();
+        out.try_reserve_exact(capacity)
+            .map_err(|_| Error::InvalidLayout("record too large"))?;
         for block_index in 0..self.entries.len() {
             let entry = self.entries[block_index];
             let block_end = entry
@@ -260,24 +267,37 @@ impl Archive {
                 continue;
             }
             let stored = self.read_stored(block_index)?;
-            let decoded = decode_checked(&entry, &stored, block_index as u64)?;
-            if decoded.len() as u64 != entry.raw_len {
+            let local_start = overlap_start - entry.source_offset;
+            let local_end = overlap_end - entry.source_offset;
+            let mut block_pos = 0u64;
+            decode_checked_to(&entry, &stored, block_index as u64, &mut |chunk| {
+                let chunk_end = block_pos
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(Error::InvalidLayout("length overflow"))?;
+                let take_start = block_pos.max(local_start);
+                let take_end = chunk_end.min(local_end);
+                if take_start < take_end {
+                    let start = usize::try_from(take_start - block_pos)
+                        .map_err(|_| Error::InvalidLayout("offset too large"))?;
+                    let end = usize::try_from(take_end - block_pos)
+                        .map_err(|_| Error::InvalidLayout("offset too large"))?;
+                    let slice = chunk.get(start..end).ok_or(Error::CorruptBlock {
+                        block: block_index as u64,
+                        reason: "block shorter than raw length",
+                    })?;
+                    out.try_reserve(slice.len())
+                        .map_err(|_| Error::InvalidLayout("record too large"))?;
+                    out.extend_from_slice(slice);
+                }
+                block_pos = chunk_end;
+                Ok(())
+            })?;
+            if block_pos != entry.raw_len {
                 return Err(Error::CorruptBlock {
                     block: block_index as u64,
                     reason: "decoded length mismatch",
                 });
             }
-            let local_start = usize::try_from(overlap_start - entry.source_offset)
-                .map_err(|_| Error::InvalidLayout("offset too large"))?;
-            let local_end = usize::try_from(overlap_end - entry.source_offset)
-                .map_err(|_| Error::InvalidLayout("offset too large"))?;
-            let slice = decoded
-                .get(local_start..local_end)
-                .ok_or(Error::CorruptBlock {
-                    block: block_index as u64,
-                    reason: "block shorter than raw length",
-                })?;
-            out.extend_from_slice(slice);
         }
         if out.len() as u64 != record.source_len {
             return Err(Error::RecordIndexMismatch(
@@ -288,18 +308,26 @@ impl Archive {
     }
 
     pub fn decompress_to<W: Write>(&mut self, writer: &mut W) -> Result<(), Error> {
+        let mut hasher = blake3::Hasher::new();
         let mut total = 0u64;
         for index in 0..self.entries.len() {
             let entry = self.entries[index];
             let stored = self.read_stored(index)?;
-            let decoded = decode_checked(&entry, &stored, index as u64)?;
-            if decoded.len() as u64 != entry.raw_len {
+            let mut block_bytes = 0u64;
+            decode_checked_to(&entry, &stored, index as u64, &mut |chunk| {
+                block_bytes = block_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(Error::InvalidLayout("length overflow"))?;
+                writer.write_all(chunk)?;
+                hasher.update(chunk);
+                Ok(())
+            })?;
+            if block_bytes != entry.raw_len {
                 return Err(Error::CorruptBlock {
                     block: index as u64,
                     reason: "decoded length mismatch",
                 });
             }
-            writer.write_all(&decoded)?;
             total = total
                 .checked_add(entry.raw_len)
                 .ok_or(Error::InvalidLayout("length overflow"))?;
@@ -309,6 +337,9 @@ impl Archive {
                 "decoded length does not match original length",
             ));
         }
+        if *hasher.finalize().as_bytes() != self.footer.digest {
+            return Err(Error::DigestMismatch);
+        }
         Ok(())
     }
 
@@ -316,24 +347,29 @@ impl Archive {
         let entry = self.entries[index];
         let len = usize::try_from(entry.stored_len)
             .map_err(|_| Error::InvalidLayout("block too large"))?;
-        let mut stored = vec![0u8; len];
+        let mut stored = Vec::new();
+        stored
+            .try_reserve_exact(len)
+            .map_err(|_| Error::InvalidLayout("block too large"))?;
+        stored.resize(len, 0);
         read_at(&mut self.file, self.data_offsets[index], &mut stored)?;
         Ok(stored)
     }
 }
 
-fn decode_checked<'a>(
+fn decode_checked_to(
     entry: &BlockEntry,
-    stored: &'a [u8],
+    stored: &[u8],
     block: u64,
-) -> Result<Cow<'a, [u8]>, Error> {
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     if crc32c::crc32c(stored) != entry.crc32c {
         return Err(Error::CorruptBlock {
             block,
             reason: "crc32c mismatch",
         });
     }
-    codec::decode_block(entry.codec_id, stored, entry.raw_len, block)
+    codec::decode_block_to(entry.codec_id, stored, entry.raw_len, block, sink)
 }
 
 fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), Error> {

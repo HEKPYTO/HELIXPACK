@@ -3,7 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 data_dir="${HELIXPACK_TEST_DATA_DIR:-$repo_root/target/test-data}"
-threads="${BENCH_THREADS:-4}"
+helix_threads=1
+genz_threads="${BENCH_GENZ_THREADS:-${BENCH_THREADS:-4}}"
 runs="${BENCH_RUNS:-5}"
 work_dir="$(mktemp -d)"
 baseline="$repo_root/benches/baseline.json"
@@ -17,6 +18,13 @@ for tool in gzip zstd; do
   fi
 done
 
+gzip_version="$(gzip --version | awk 'NR == 1 { print $2 }')"
+zstd_version="$(zstd --version | sed -n 's/.*v\([0-9][0-9.]*\).*/\1/p')"
+if [ -z "$gzip_version" ] || [ -z "$zstd_version" ]; then
+  echo "bench: unable to determine gzip or zstd version" >&2
+  exit 1
+fi
+
 if [ ! -f "$data_dir/NC_000913.3.fa" ]; then
   "$repo_root/scripts/fetch-ecoli.sh" > /dev/null
 fi
@@ -28,11 +36,12 @@ cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" > /dev/nu
 helix_bin="${HELIXPACK_BIN:-$repo_root/target/release/helixpack}"
 
 genz_work="${GENZ_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/helixpack-genz-reference}"
+genz_repository="https://github.com/ALSER-Lab/GenZ.git"
 genz_commit="6247e3913b5ef039438caa7bf05ebfb1e073ac26"
 if [ ! -x "$genz_work/genz" ] || [ "$(cat "$genz_work/commit" 2>/dev/null || true)" != "$genz_commit" ]; then
   github_dir="$(dirname "$genz_work")/genz-github"
   if [ ! -d "$github_dir/.git" ]; then
-    git clone https://github.com/ALSER-Lab/GenZ.git "$github_dir"
+    git clone "$genz_repository" "$github_dir"
   fi
   git -C "$github_dir" checkout "$genz_commit"
   make -C "$github_dir" -s
@@ -61,7 +70,7 @@ cur_input=""
 cur_dir=""
 
 do_helix_compress() {
-  "$helix_bin" compress -t "$threads" -o "$cur_dir/helixpack.hlx" "$cur_input"
+  "$helix_bin" compress -t "$helix_threads" -o "$cur_dir/helixpack.hlx" "$cur_input"
 }
 do_helix_decompress() {
   "$helix_bin" decompress -o "$cur_dir/helixpack.out" "$cur_dir/helixpack.hlx"
@@ -79,7 +88,7 @@ do_zstd_decompress() {
   zstd -dq -c "$cur_dir/zstd.zst" > "$cur_dir/zstd.out"
 }
 do_genz_compress() {
-  "$genz_bin" compress --checksum -f -t "$threads" -o "$cur_dir/genz.genz" "$cur_input"
+  "$genz_bin" compress --checksum -f -t "$genz_threads" -o "$cur_dir/genz.genz" "$cur_input"
 }
 do_genz_decompress() {
   "$genz_bin" decompress -f -o "$cur_dir/genz.out" "$cur_dir/genz.genz"
@@ -205,8 +214,13 @@ cat > "$baseline_tmp" <<EOF
 {
   "cpu": "$cpu",
   "ram_bytes": $ram_bytes,
-  "threads": $threads,
+  "helixpack_threads": $helix_threads,
+  "genz_threads": $genz_threads,
   "runs": $runs,
+  "genz_repository": "$genz_repository",
+  "genz_commit": "$genz_commit",
+  "gzip_version": "$gzip_version",
+  "zstd_version": "$zstd_version",
   "inputs": {
     "ecoli": {
       "accession": "${in_accession[ecoli]}",
@@ -223,23 +237,23 @@ cat > "$baseline_tmp" <<EOF
   },
   "commands": {
     "ecoli": {
-      "helixpack_compress": "target/release/helixpack compress -t $threads -o helixpack.hlx ${in_file[ecoli]}",
+      "helixpack_compress": "target/release/helixpack compress -t $helix_threads -o helixpack.hlx ${in_file[ecoli]}",
       "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
       "gzip_compress": "gzip -9 -c ${in_file[ecoli]}",
       "gzip_decompress": "gzip -dc gzip.gz",
       "zstd_compress": "zstd -19 -q -c ${in_file[ecoli]}",
       "zstd_decompress": "zstd -dq -c zstd.zst",
-      "genz_compress": "genz compress --checksum -f -t $threads -o genz.genz ${in_file[ecoli]}",
+      "genz_compress": "genz compress --checksum -f -t $genz_threads -o genz.genz ${in_file[ecoli]}",
       "genz_decompress": "genz decompress -f -o genz.out genz.genz"
     },
     "fastq": {
-      "helixpack_compress": "target/release/helixpack compress -t $threads -o helixpack.hlx ${in_file[fastq]}",
+      "helixpack_compress": "target/release/helixpack compress -t $helix_threads -o helixpack.hlx ${in_file[fastq]}",
       "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
       "gzip_compress": "gzip -9 -c ${in_file[fastq]}",
       "gzip_decompress": "gzip -dc gzip.gz",
       "zstd_compress": "zstd -19 -q -c ${in_file[fastq]}",
       "zstd_decompress": "zstd -dq -c zstd.zst",
-      "genz_compress": "genz compress --checksum -f -t $threads -o genz.genz ${in_file[fastq]}",
+      "genz_compress": "genz compress --checksum -f -t $genz_threads -o genz.genz ${in_file[fastq]}",
       "genz_decompress": "genz decompress -f -o genz.out genz.genz"
     }
   },

@@ -4,6 +4,7 @@ use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::archive::{Archive, Selector};
 use crate::error::Error;
@@ -18,7 +19,7 @@ pub const HELIXPACK_ERR_UNSUPPORTED: i32 = 6;
 pub const HELIXPACK_ERR_CALLBACK: i32 = 7;
 
 pub struct HelixpackArchive {
-    archive: Archive,
+    archive: Mutex<Archive>,
 }
 
 #[repr(C)]
@@ -32,6 +33,10 @@ pub struct HelixpackRecordView {
 
 pub type HelixpackRecordCallback =
     Option<unsafe extern "C" fn(ctx: *mut c_void, record: *const HelixpackRecordView) -> i32>;
+
+fn lock_archive(archive: &HelixpackArchive) -> Result<MutexGuard<'_, Archive>, i32> {
+    archive.archive.lock().map_err(|_| HELIXPACK_ERR_CORRUPT)
+}
 
 fn error_code(err: Error) -> i32 {
     match err {
@@ -73,7 +78,9 @@ fn open_impl(path: *const c_char, out: *mut *mut HelixpackArchive) -> i32 {
     };
     match Archive::open(path) {
         Ok(archive) => {
-            let handle = Box::into_raw(Box::new(HelixpackArchive { archive }));
+            let handle = Box::into_raw(Box::new(HelixpackArchive {
+                archive: Mutex::new(archive),
+            }));
             unsafe {
                 *out = handle;
             }
@@ -95,8 +102,15 @@ fn list_impl(
         Some(callback) => callback,
         None => return HELIXPACK_ERR_INVALID_ARGUMENT,
     };
-    let archive = unsafe { &(*archive).archive };
-    for (ordinal, record) in archive.records().enumerate() {
+    let records = {
+        let archive = unsafe { &*archive };
+        let guard = match lock_archive(archive) {
+            Ok(guard) => guard,
+            Err(code) => return code,
+        };
+        guard.records().collect::<Vec<_>>()
+    };
+    for (ordinal, record) in records.iter().enumerate() {
         let view = HelixpackRecordView {
             ordinal: ordinal as u64,
             source_offset: record.source_offset,
@@ -125,10 +139,16 @@ fn extract_impl(
     unsafe {
         *written = 0;
     }
-    let archive = unsafe { &mut (*archive).archive };
-    let bytes = match archive.read_record(Selector::Ordinal(ordinal)) {
-        Ok(bytes) => bytes,
-        Err(err) => return error_code(err),
+    let bytes = {
+        let archive = unsafe { &*archive };
+        let mut guard = match lock_archive(archive) {
+            Ok(guard) => guard,
+            Err(code) => return code,
+        };
+        match guard.read_record(Selector::Ordinal(ordinal)) {
+            Ok(bytes) => bytes,
+            Err(err) => return error_code(err),
+        }
     };
     let required = bytes.len();
     unsafe {

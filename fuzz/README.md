@@ -11,4 +11,6 @@ Fuzz targets use `cargo-fuzz` and `libfuzzer-sys`:
 
 Run all targets with `./scripts/check-fuzz.sh`. The script seeds local corpora from golden vectors
 and runs for `FUZZ_SECONDS` per target (default 10). The nightly workflow runs each target for 300
-seconds.
+seconds. The fuzz package builds against the library at the repository root and shares its version.
+The block decoder target caps the declared decoded length at 16 MiB so fuzzing exercises parser and
+validation paths without materializing multi-gigabyte outputs through the owning decode API.

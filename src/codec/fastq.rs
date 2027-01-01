@@ -2,9 +2,9 @@ use crate::error::Error;
 use crate::format::encode_varint;
 
 use super::{
-    BasePacker, OP_HEADER, OP_QUAL_RUN, OP_SEPARATOR, OP_SEQ_RUN, SequenceReader, TERM_CRLF,
-    TERM_LF, TERM_NONE, block_error, canonical_code, find_line_end, parse_exceptions, read_varint,
-    split_terminator, to_usize, validate_sequence_streams,
+    BasePacker, Emitter, OP_HEADER, OP_QUAL_RUN, OP_SEPARATOR, OP_SEQ_RUN, SequenceReader,
+    TERM_CRLF, TERM_LF, TERM_NONE, block_error, canonical_code, find_line_end, parse_exceptions,
+    read_varint, split_terminator, to_usize, validate_sequence_streams,
 };
 
 const QUALITY_RAW: u8 = 0;
@@ -122,7 +122,12 @@ pub(super) fn encode(raw: &[u8]) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Vec<u8>, Error> {
+pub(super) fn decode_stream(
+    stored: &[u8],
+    raw_len: u64,
+    block_index: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     if stored.len() < 2 {
         return Err(block_error(block_index, "truncated codec payload"));
     }
@@ -171,15 +176,13 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
         exceptions.len() as u64,
         block_index,
     )?;
-    let quality = decode_quality(quality_mode, qual_stream, layout.qual_content, block_index)?;
+    validate_quality(quality_mode, qual_stream, layout.qual_content, block_index)?;
 
-    let raw_capacity = to_usize(raw_len, block_index)?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(raw_capacity)
-        .map_err(|_| block_error(block_index, "decoded length overflow"))?;
+    let mut quality = QualityReader::new(quality_mode, qual_stream, block_index);
+    let mut emitter = Emitter::new(sink, raw_len, block_index)?;
     let mut fmt_cursor = 0usize;
     let mut content_index = 0u64;
-    let mut qual_index = 0usize;
+    let mut qual_index = 0u64;
     let mut sequence = SequenceReader::new(seq_stream, &exceptions, alphabet, block_index);
     while fmt_cursor < fmt_stream.len() {
         let opcode = fmt_stream[fmt_cursor];
@@ -194,7 +197,7 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
                 let literal = fmt_stream
                     .get(fmt_cursor..end)
                     .ok_or_else(|| block_error(block_index, "literal extends past stream"))?;
-                out.extend_from_slice(literal);
+                emitter.push_slice(literal)?;
                 fmt_cursor = end;
             }
             OP_SEQ_RUN => {
@@ -203,15 +206,34 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
                     .get(fmt_cursor)
                     .ok_or_else(|| block_error(block_index, "missing terminator kind"))?;
                 fmt_cursor += 1;
+                if term > TERM_CRLF {
+                    return Err(block_error(block_index, "invalid terminator kind"));
+                }
                 let repeat = read_varint(fmt_stream, &mut fmt_cursor, block_index)?;
                 let content_len = to_usize(content_len, block_index)?;
                 let repeat = to_usize(repeat, block_index)?;
                 for _ in 0..repeat {
-                    for _ in 0..content_len {
-                        out.push(sequence.next_byte(content_index)?);
-                        content_index += 1;
+                    if content_len > 0 {
+                        let first = sequence.next_byte(content_index)?;
+                        content_index = content_index
+                            .checked_add(1)
+                            .ok_or_else(|| block_error(block_index, "content index overflow"))?;
+                        if matches!(first, b'+' | b'-') {
+                            return Err(block_error(
+                                block_index,
+                                "sequence line starts with separator marker",
+                            ));
+                        }
+                        emitter.push_byte(first)?;
+                        for _ in 1..content_len {
+                            let byte = sequence.next_byte(content_index)?;
+                            content_index = content_index.checked_add(1).ok_or_else(|| {
+                                block_error(block_index, "content index overflow")
+                            })?;
+                            emitter.push_byte(byte)?;
+                        }
                     }
-                    push_terminator(&mut out, term);
+                    emitter.push_terminator(term)?;
                 }
             }
             OP_QUAL_RUN => {
@@ -220,19 +242,21 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
                     .get(fmt_cursor)
                     .ok_or_else(|| block_error(block_index, "missing terminator kind"))?;
                 fmt_cursor += 1;
+                if term > TERM_CRLF {
+                    return Err(block_error(block_index, "invalid terminator kind"));
+                }
                 let repeat = read_varint(fmt_stream, &mut fmt_cursor, block_index)?;
                 let content_len = to_usize(content_len, block_index)?;
                 let repeat = to_usize(repeat, block_index)?;
                 for _ in 0..repeat {
-                    let end = qual_index
-                        .checked_add(content_len)
+                    for _ in 0..content_len {
+                        let byte = quality.next_byte()?;
+                        emitter.push_byte(byte)?;
+                    }
+                    qual_index = qual_index
+                        .checked_add(content_len as u64)
                         .ok_or_else(|| block_error(block_index, "quality offset overflow"))?;
-                    let slice = quality
-                        .get(qual_index..end)
-                        .ok_or_else(|| block_error(block_index, "quality stream truncated"))?;
-                    out.extend_from_slice(slice);
-                    qual_index = end;
-                    push_terminator(&mut out, term);
+                    emitter.push_terminator(term)?;
                 }
             }
             _ => return Err(block_error(block_index, "invalid formatting opcode")),
@@ -241,14 +265,11 @@ pub(super) fn decode(stored: &[u8], raw_len: u64, block_index: u64) -> Result<Ve
     if content_index != layout.seq_content
         || sequence.canonical_consumed() != canonical_count
         || sequence.exceptions_consumed() != exceptions.len()
-        || qual_index as u64 != layout.qual_content
+        || qual_index != layout.qual_content
     {
         return Err(block_error(block_index, "stream consumption mismatch"));
     }
-    if out.len() as u64 != raw_len {
-        return Err(block_error(block_index, "decoded length mismatch"));
-    }
-    Ok(out)
+    emitter.finish()
 }
 
 struct FormatLayout {
@@ -402,17 +423,16 @@ fn validate_formatting(
     })
 }
 
-fn decode_quality(mode: u8, stream: &[u8], total: u64, block_index: u64) -> Result<Vec<u8>, Error> {
-    let capacity = to_usize(total, block_index)?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(capacity)
-        .map_err(|_| block_error(block_index, "quality length overflow"))?;
+fn validate_quality(mode: u8, stream: &[u8], total: u64, block_index: u64) -> Result<(), Error> {
     match mode {
         QUALITY_RAW => {
             if stream.len() as u64 != total {
                 return Err(block_error(block_index, "quality stream length mismatch"));
             }
-            out.extend_from_slice(stream);
+            if stream.contains(&b'\n') {
+                return Err(block_error(block_index, "line break in quality content"));
+            }
+            Ok(())
         }
         QUALITY_RLE => {
             let mut cursor = 0usize;
@@ -427,6 +447,9 @@ fn decode_quality(mode: u8, stream: &[u8], total: u64, block_index: u64) -> Resu
                     .get(cursor)
                     .ok_or_else(|| block_error(block_index, "truncated quality run"))?;
                 cursor += 1;
+                if byte == b'\n' {
+                    return Err(block_error(block_index, "line break in quality content"));
+                }
                 if previous == Some(byte) {
                     return Err(block_error(block_index, "adjacent equal quality runs"));
                 }
@@ -437,17 +460,69 @@ fn decode_quality(mode: u8, stream: &[u8], total: u64, block_index: u64) -> Resu
                 if produced > total {
                     return Err(block_error(block_index, "quality run exceeds content"));
                 }
-                for _ in 0..run {
-                    out.push(byte);
-                }
             }
             if produced != total {
                 return Err(block_error(block_index, "quality stream length mismatch"));
             }
+            Ok(())
         }
-        _ => return Err(block_error(block_index, "invalid quality mode")),
+        _ => Err(block_error(block_index, "invalid quality mode")),
     }
-    Ok(out)
+}
+
+struct QualityReader<'a> {
+    mode: u8,
+    stream: &'a [u8],
+    cursor: usize,
+    run_remaining: u64,
+    current: u8,
+    block_index: u64,
+}
+
+impl<'a> QualityReader<'a> {
+    fn new(mode: u8, stream: &'a [u8], block_index: u64) -> Self {
+        QualityReader {
+            mode,
+            stream,
+            cursor: 0,
+            run_remaining: 0,
+            current: 0,
+            block_index,
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<u8, Error> {
+        match self.mode {
+            QUALITY_RAW => {
+                let byte = *self
+                    .stream
+                    .get(self.cursor)
+                    .ok_or_else(|| block_error(self.block_index, "quality stream truncated"))?;
+                self.cursor += 1;
+                Ok(byte)
+            }
+            QUALITY_RLE => {
+                if self.run_remaining == 0 {
+                    let mut cursor = self.cursor;
+                    let run = read_varint(self.stream, &mut cursor, self.block_index)?;
+                    let byte = *self
+                        .stream
+                        .get(cursor)
+                        .ok_or_else(|| block_error(self.block_index, "truncated quality run"))?;
+                    cursor += 1;
+                    self.cursor = cursor;
+                    self.run_remaining = run;
+                    self.current = byte;
+                }
+                if self.run_remaining == 0 {
+                    return Err(block_error(self.block_index, "zero quality run"));
+                }
+                self.run_remaining -= 1;
+                Ok(self.current)
+            }
+            _ => Err(block_error(self.block_index, "invalid quality mode")),
+        }
+    }
 }
 
 fn parse_structure(raw: &[u8]) -> Option<Vec<LineRef>> {
@@ -560,13 +635,5 @@ fn flush_run(fmt_stream: &mut Vec<u8>, run: &mut Option<Run>) {
         encode_varint(active.content_len as u64, fmt_stream);
         fmt_stream.push(active.term);
         encode_varint(active.repeat, fmt_stream);
-    }
-}
-
-fn push_terminator(out: &mut Vec<u8>, term: u8) {
-    match term {
-        TERM_LF => out.push(b'\n'),
-        TERM_CRLF => out.extend_from_slice(b"\r\n"),
-        _ => {}
     }
 }

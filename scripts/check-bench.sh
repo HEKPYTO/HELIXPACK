@@ -4,7 +4,6 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 baseline="$repo_root/benches/baseline.json"
 data_dir="${HELIXPACK_TEST_DATA_DIR:-$repo_root/target/test-data}"
-threads="${BENCH_THREADS:-4}"
 runs="${BENCH_RUNS:-5}"
 strict_time="${BENCH_STRICT_TIME:-0}"
 
@@ -64,7 +63,7 @@ best_ms() {
 
 cur_input=""
 do_compress() {
-  "$helix_bin" compress -t "$threads" -o "$out_dir/bench.hlx" "$cur_input"
+  "$helix_bin" compress -t 1 -o "$out_dir/bench.hlx" "$cur_input"
 }
 do_decompress() {
   "$helix_bin" decompress -o "$out_dir/bench.out" "$out_dir/bench.hlx"

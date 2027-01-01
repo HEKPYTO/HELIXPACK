@@ -3,6 +3,10 @@
 - [golden.rs](golden.rs) pins the synthetic IUPAC FASTA golden vector, its record index, committed
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
   determinism across `threads` option values, and multi-block FASTA splitting.
+- [hardening.rs](hardening.rs) covers crafted huge record and block lengths, chunked streaming for
+  repeated FASTA runs and FASTQ RLE quality, footer digest validation during decompression with repaired
+  metadata CRC, and malformed payload rejection for embedded line breaks, non-final header literals, and
+  sequence lines starting with structural markers.
 - [cli.rs](cli.rs) exercises compress, decompress, test, list, info, and extract through the binary,
   including atomic output behavior, every corrupt byte, block-boundary truncation, broken-pipe
   handling, and usage versus I/O exit codes.

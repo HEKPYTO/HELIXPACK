@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -18,6 +18,20 @@ fn vector_path(name: &str) -> std::path::PathBuf {
 
 fn run(args: &[&str]) -> Output {
     bin().args(args).output().expect("run helixpack")
+}
+
+fn run_with_closed_stdout_pipe(args: &[&str]) -> Output {
+    let mut child = bin()
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn helixpack");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut first = [0u8; 1];
+    stdout.read_exact(&mut first).expect("read first byte");
+    drop(stdout);
+    child.wait_with_output().expect("wait for helixpack")
 }
 
 #[test]
@@ -437,6 +451,149 @@ fn cli_list_handles_broken_pipe_without_panicking() {
     let output = child.wait_with_output().expect("wait for list");
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+}
+
+#[test]
+fn cli_compress_broken_pipe_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("large.bin");
+    fs::write(&input, vec![b'x'; 2 * 1024 * 1024]).expect("write input");
+    let output = run_with_closed_stdout_pipe(&["compress", input.to_str().expect("path")]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn cli_decompress_broken_pipe_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("large.bin");
+    let archive = dir.path().join("large.hlx");
+    fs::write(&input, vec![b'x'; 2 * 1024 * 1024]).expect("write input");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    let output = run_with_closed_stdout_pipe(&["decompress", archive.to_str().expect("path")]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn cli_extract_stdout_broken_pipe_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("large.fa");
+    let archive = dir.path().join("large.hlx");
+    let line = format!("{}\n", "A".repeat(80));
+    fs::write(&input, format!(">big\n{}", line.repeat(20000))).expect("write input");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    let output = run_with_closed_stdout_pipe(&[
+        "extract",
+        "--ordinal",
+        "0",
+        "--stdout",
+        archive.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_atomic_output_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = vector_path("iupac.fa");
+    let archive = dir.path().join("out.hlx");
+    fs::write(&archive, b"old").expect("write old output");
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).expect("set mode");
+    let output = run(&[
+        "compress",
+        "-o",
+        archive.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    let mode = fs::metadata(&archive)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        fs::read(&archive).expect("read archive"),
+        fs::read(vector_path("iupac.fa.hlx")).expect("read golden")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_output_to_dev_null_succeeds() {
+    let input = vector_path("iupac.fa");
+    let output = run(&["compress", "-o", "/dev/null", input.to_str().expect("path")]);
+    assert!(output.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_output_rejects_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("in.fa");
+    fs::copy(vector_path("iupac.fa"), &input).expect("copy input");
+    let output_dir = dir.path().join("out");
+    fs::create_dir(&output_dir).expect("create output dir");
+    let output = run(&[
+        "compress",
+        "-o",
+        output_dir.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output_dir.is_dir());
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_output_writes_through_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = vector_path("iupac.fa");
+    let target = dir.path().join("target.hlx");
+    let link = dir.path().join("link.hlx");
+    fs::write(&target, b"old").expect("write target");
+    symlink(&target, &link).expect("create symlink");
+    let output = run(&[
+        "compress",
+        "-o",
+        link.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("link metadata")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read(&target).expect("read target"),
+        fs::read(vector_path("iupac.fa.hlx")).expect("read golden")
+    );
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries.len(), 2);
 }
 
 #[test]

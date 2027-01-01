@@ -1,4 +1,4 @@
-.TH HELIXPACK 1 "HelixPack 0.1.0" "User Commands"
+.TH HELIXPACK 1 "HelixPack 0.1.1" "User Commands"
 .SH NAME
 helixpack \- lossless, seekable archiver for FASTA and FASTQ files
 .SH SYNOPSIS
@@ -28,8 +28,10 @@ writes to a file instead of standard output.
 .RB [ \-o " OUT" ]
 .I IN
 Verify the archive and write the original bytes to
-.IR OUT
-or standard output.
+.IR OUT .
+When
+.B \-o
+is omitted, write to standard output.
 .TP
 .B test
 .I IN
@@ -49,7 +51,7 @@ Print format version, content kind, sizes, block count, record count, and digest
 .RB ( \-o " OUT" " | " \-\-stdout )
 .I IN
 Extract one record by name or zero-based ordinal. Reads only blocks overlapping the record, writes
-output atomically when using
+regular output files atomically when using
 .BR \-o ,
 and writes nothing on error when using
 .BR \-\-stdout .
@@ -61,8 +63,10 @@ Thread count option. Accepted for compatibility; this release compresses on one 
 .TP
 .BR \-o ", " \-\-output " OUT"
 Write output to
-.IR OUT
-using a temporary file and atomic rename.
+.IR OUT .
+Regular files use a temporary file in the destination directory and an atomic rename, which
+preserves the permissions of an existing regular destination. Symlinks, devices, and FIFOs are
+written directly without a temporary file.
 .TP
 .B \-\-stdout
 Write the extracted record to standard output.

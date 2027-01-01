@@ -1,21 +1,47 @@
 # include
 
-[helixpack.h](helixpack.h) is the C header for the static library. It declares an opaque archive
-handle and functions for `helixpack_open`, `helixpack_list`, `helixpack_extract`, and
-`helixpack_close`.
+[helixpack.h](helixpack.h) is the C header for the static library. It declares the opaque
+`helixpack_archive` handle and functions for `helixpack_open`, `helixpack_list`,
+`helixpack_extract`, and `helixpack_close`. Release archives ship this document as `C-ABI.md`.
 
-`helixpack_open` opens and validates the archive metadata. `helixpack_list` calls a visitor with
-each record view. The view name pointer is valid only for the duration of the callback, is not
-NUL-terminated, and must be copied to retain it. The callback returns 0 to continue; any nonzero
-return stops the iteration and makes `helixpack_list` return `HELIXPACK_ERR_CALLBACK`.
+`helixpack_open` opens and validates archive metadata and returns a handle through `out`. `path`
+and `out` must be non-null. On success it returns `HELIXPACK_OK` and stores the handle in `*out`.
 
-`helixpack_extract` copies the selected ordinal record into a caller buffer. On entry it sets
-`*written` to 0. Calling it with a null buffer and zero length returns the required size with
+`helixpack_list` snapshots record metadata, including owned copies of each name, under the handle
+mutex and releases the mutex before invoking callbacks. The callback receives a
+`helixpack_record_view` and its `name` pointer. Both are valid only for the duration of that
+callback; `name` is not NUL-terminated and must be copied to retain it. The callback returns 0 to
+continue. Any nonzero return stops iteration and makes `helixpack_list` return
+`HELIXPACK_ERR_CALLBACK`. Because iteration uses the snapshot, the callback may reenter
+`helixpack_extract` or `helixpack_list` on the same handle, or close the handle with
+`helixpack_close` without deadlock or use-after-free. The remaining callbacks still run from the
+snapshot, but must not pass the closed handle to another API function.
+
+`helixpack_list` and `helixpack_extract` serialize archive access with an internal mutex. A lock
+poisoned by a caught panic makes the call return `HELIXPACK_ERR_CORRUPT`. Callers must not call
+`helixpack_close` concurrently with another active call on the same handle from another thread,
+except that a `helixpack_list` callback may close the handle as described above. Closing a handle
+twice is undefined behavior.
+
+`helixpack_extract` copies the selected zero-based ordinal record into a caller buffer. On entry it
+sets `*written` to 0. `archive` and `written` must be non-null, and `out` may be null only when
+`out_len` is 0. Calling it with a null buffer and zero length returns the required size with
 `HELIXPACK_ERR_BUFFER_TOO_SMALL` for nonempty records and `HELIXPACK_OK` with size 0 for an empty
-record. A buffer smaller than the record also returns `HELIXPACK_ERR_BUFFER_TOO_SMALL` with the
-required size in `*written`. `helixpack_close` releases the handle.
+record. A buffer smaller than the record returns `HELIXPACK_ERR_BUFFER_TOO_SMALL` with the required
+size in `*written`. `helixpack_close` releases the handle and accepts null.
 
-Build and smoke test the library with `./scripts/check-c-abi.sh`. Status values are
-`HELIXPACK_OK` plus invalid argument, not found, buffer too small, I/O error, corrupt archive,
-unsupported feature, and callback failure. A panic inside the library is caught at the FFI boundary
-and reported as `HELIXPACK_ERR_CORRUPT`.
+Status values:
+
+- `HELIXPACK_OK` (0): call succeeded.
+- `HELIXPACK_ERR_INVALID_ARGUMENT` (1): a required pointer or callback is null, or the buffer
+  arguments are inconsistent.
+- `HELIXPACK_ERR_NOT_FOUND` (2): the requested record ordinal does not exist.
+- `HELIXPACK_ERR_BUFFER_TOO_SMALL` (3): the output buffer is smaller than the required size.
+- `HELIXPACK_ERR_IO` (4): filesystem I/O failed.
+- `HELIXPACK_ERR_CORRUPT` (5): archive metadata, block, digest, or record index is invalid, a lock is
+  poisoned, or a panic was caught at the FFI boundary.
+- `HELIXPACK_ERR_UNSUPPORTED` (6): the archive version, content kind, or codec is unsupported.
+- `HELIXPACK_ERR_CALLBACK` (7): the record callback returned nonzero.
+
+Build and smoke test the library with `./scripts/check-c-abi.sh`. A panic inside the library is
+caught at the FFI boundary and reported as `HELIXPACK_ERR_CORRUPT`.

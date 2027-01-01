@@ -11,3 +11,10 @@
 
 The encoder selects a stream codec only when its payload is strictly smaller than the raw block;
 otherwise the block uses codec 0. Unknown codec ids fail with an unsupported-codec error.
+
+Block decoding streams into fixed-size chunks. Verification, decompression, and record extraction use
+bounded decode buffers, and quality RLE is expanded while streaming. Non-raw allocations are fallible
+and return errors instead of aborting. Decoders reject line breaks in FASTA header literals except an
+optional final LF, reject non-final FASTA header literals without LF, reject line breaks in sequence
+exceptions and quality content, reject FASTA sequence lines starting with `>`, and reject FASTQ
+sequence lines starting with `+` or `-`.

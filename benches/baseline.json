@@ -2,6 +2,7 @@
   "cpu": "13th Gen Intel(R) Core(TM) i9-13900K",
   "ram_bytes": 33387212800,
   "helixpack_threads": 1,
+  "helixpack_multi_threads": 4,
   "genz_threads": 4,
   "runs": 5,
   "genz_repository": "https://github.com/ALSER-Lab/GenZ.git",
@@ -25,7 +26,9 @@
   "commands": {
     "ecoli": {
       "helixpack_compress": "target/release/helixpack compress -t 1 -o helixpack.hlx NC_000913.3.fa",
+      "helixpack_compress_multi": "target/release/helixpack compress -t 4 -o helixpack-multi.hlx NC_000913.3.fa",
       "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
+      "helixpack_decompress_multi": "target/release/helixpack decompress -o helixpack-multi.out helixpack-multi.hlx",
       "gzip_compress": "gzip -9 -c NC_000913.3.fa",
       "gzip_decompress": "gzip -dc gzip.gz",
       "zstd_compress": "zstd -19 -q -c NC_000913.3.fa",
@@ -35,7 +38,9 @@
     },
     "fastq": {
       "helixpack_compress": "target/release/helixpack compress -t 1 -o helixpack.hlx DRR185769_1.fastq",
+      "helixpack_compress_multi": "target/release/helixpack compress -t 4 -o helixpack-multi.hlx DRR185769_1.fastq",
       "helixpack_decompress": "target/release/helixpack decompress -o helixpack.out helixpack.hlx",
+      "helixpack_decompress_multi": "target/release/helixpack decompress -o helixpack-multi.out helixpack-multi.hlx",
       "gzip_compress": "gzip -9 -c DRR185769_1.fastq",
       "gzip_decompress": "gzip -dc gzip.gz",
       "zstd_compress": "zstd -19 -q -c DRR185769_1.fastq",
@@ -49,52 +54,66 @@
       "helixpack": {
         "archive_bytes": 1160678,
         "ratio": 4.0563,
-        "compress_ms": 102,
-        "decompress_ms": 174
+        "compress_ms": 104,
+        "decompress_ms": 208
+      },
+      "helixpack_multi": {
+        "threads": 4,
+        "archive_bytes": 1160678,
+        "ratio": 4.0563,
+        "compress_ms": 117,
+        "decompress_ms": 212
       },
       "gzip": {
         "archive_bytes": 1387088,
         "ratio": 3.3942,
-        "compress_ms": 7133,
-        "decompress_ms": 20
+        "compress_ms": 7201,
+        "decompress_ms": 16
       },
       "zstd": {
         "archive_bytes": 1315192,
         "ratio": 3.5797,
-        "compress_ms": 5126,
-        "decompress_ms": 8
+        "compress_ms": 4177,
+        "decompress_ms": 7
       },
       "genz": {
         "archive_bytes": 1160727,
         "ratio": 4.0561,
-        "compress_ms": 10,
-        "decompress_ms": 6
+        "compress_ms": 8,
+        "decompress_ms": 4
       }
     },
     "fastq": {
       "helixpack": {
         "archive_bytes": 12476207,
         "ratio": 1.8308,
-        "compress_ms": 373,
-        "decompress_ms": 842
+        "compress_ms": 366,
+        "decompress_ms": 813
+      },
+      "helixpack_multi": {
+        "threads": 4,
+        "archive_bytes": 12476207,
+        "ratio": 1.8308,
+        "compress_ms": 154,
+        "decompress_ms": 519
       },
       "gzip": {
         "archive_bytes": 6606733,
         "ratio": 3.4573,
-        "compress_ms": 12837,
-        "decompress_ms": 119
+        "compress_ms": 7309,
+        "decompress_ms": 96
       },
       "zstd": {
         "archive_bytes": 4422772,
         "ratio": 5.1645,
-        "compress_ms": 23398,
-        "decompress_ms": 96
+        "compress_ms": 21726,
+        "decompress_ms": 27
       },
       "genz": {
         "archive_bytes": 7276402,
         "ratio": 3.1391,
-        "compress_ms": 86,
-        "decompress_ms": 54
+        "compress_ms": 37,
+        "decompress_ms": 35
       },
       "quality_candidates": {
         "raw_quality_bytes": 10878136,

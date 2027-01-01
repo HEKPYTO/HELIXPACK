@@ -7,9 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Parser, Subcommand};
 
-use crate::archive::{Archive, Options, Selector};
+use crate::archive::{Archive, Options, Selector, validate_threads};
 use crate::error::Error;
 use crate::format::ContentKind;
+
+mod contract;
+
+use contract::{CommandKind, ExtractTarget, classify_error, extract_destination, extract_target};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -67,15 +71,26 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(args).map(|_| ())
+    let cli = Cli::try_parse_from(args)?;
+    if let Command::Compress { threads, .. } = cli.command {
+        validate_threads(threads).map_err(|err| {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, err.to_string())
+        })?;
+    }
+    Ok(())
 }
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    let tolerate_broken_pipe = matches!(
-        &cli.command,
-        Command::Test { .. } | Command::List { .. } | Command::Info { .. }
-    );
+    let command_kind = match &cli.command {
+        Command::Compress { .. } => CommandKind::Compress,
+        Command::Decompress { .. } => CommandKind::Decompress,
+        Command::Test { .. } => CommandKind::Test,
+        Command::List { .. } => CommandKind::List,
+        Command::Info { .. } => CommandKind::Info,
+        Command::Extract { .. } => CommandKind::Extract,
+    };
+    let tolerate_broken_pipe = command_kind.tolerates_broken_pipe();
     let result = match cli.command {
         Command::Compress {
             threads,
@@ -96,20 +111,20 @@ pub fn run() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Error::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe && tolerate_broken_pipe => {
-            ExitCode::SUCCESS
-        }
         Err(err) => {
-            eprintln!("helixpack: {err}");
-            ExitCode::from(err.exit_code())
+            let status = classify_error(&err, tolerate_broken_pipe);
+            if status == 0 {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("helixpack: {err}");
+                ExitCode::from(status)
+            }
         }
     }
 }
 
 fn compress(threads: usize, output: Option<PathBuf>, input: PathBuf) -> Result<(), Error> {
-    if threads == 0 {
-        return Err(Error::Usage("threads must be at least 1".into()));
-    }
+    validate_threads(threads)?;
     let options = Options {
         content_kind: None,
         threads,
@@ -190,28 +205,15 @@ fn extract_record(
     output: Option<PathBuf>,
     input: PathBuf,
 ) -> Result<(), Error> {
-    let destination = match (stdout, output) {
-        (true, None) => None,
-        (false, Some(path)) => Some(path),
-        _ => {
-            return Err(Error::Usage(
-                "extract requires exactly one of -o OUT or --stdout".into(),
-            ));
-        }
-    };
+    let destination = extract_destination(stdout, output.as_deref())?;
     let mut archive = Archive::open(&input)?;
-    let bytes = match (record, ordinal) {
-        (Some(name), None) => archive.read_record(Selector::Name(name.as_bytes()))?,
-        (None, Some(ordinal)) => archive.read_record(Selector::Ordinal(ordinal))?,
-        _ => {
-            return Err(Error::Usage(
-                "extract requires exactly one of --record or --ordinal".into(),
-            ));
-        }
+    let bytes = match extract_target(record.as_deref(), ordinal)? {
+        ExtractTarget::Name(name) => archive.read_record(Selector::Name(name.as_bytes()))?,
+        ExtractTarget::Ordinal(ordinal) => archive.read_record(Selector::Ordinal(ordinal))?,
     };
     match destination {
         Some(path) => {
-            write_atomic(&path, |file| {
+            write_atomic(path, |file| {
                 file.write_all(&bytes)?;
                 Ok(())
             })?;
@@ -342,6 +344,18 @@ fn write_direct<T>(
 }
 
 #[cfg(unix)]
+fn is_direct_device(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = meta.file_type();
+    file_type.is_char_device() || file_type.is_fifo()
+}
+
+#[cfg(not(unix))]
+fn is_direct_device(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn sync_parent_dir(path: &Path) {
     if let Ok(dir) = File::open(parent_dir(path)) {
         let _ = dir.sync_all();
@@ -360,7 +374,13 @@ fn write_atomic<T>(
             return Err(Error::Io(io::Error::other("output path is a directory")));
         }
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
-        Ok(_) => return write_direct(path, action),
+        Ok(meta) if meta.file_type().is_symlink() => None,
+        Ok(meta) if is_direct_device(&meta) => return write_direct(path, action),
+        Ok(_) => {
+            return Err(Error::Io(io::Error::other(
+                "output path is not a regular file",
+            )));
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(Error::Io(err)),
     };

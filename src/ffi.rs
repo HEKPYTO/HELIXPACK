@@ -7,16 +7,18 @@ use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::archive::{Archive, Selector};
-use crate::error::Error;
 
-pub const HELIXPACK_OK: i32 = 0;
-pub const HELIXPACK_ERR_INVALID_ARGUMENT: i32 = 1;
-pub const HELIXPACK_ERR_NOT_FOUND: i32 = 2;
-pub const HELIXPACK_ERR_BUFFER_TOO_SMALL: i32 = 3;
-pub const HELIXPACK_ERR_IO: i32 = 4;
-pub const HELIXPACK_ERR_CORRUPT: i32 = 5;
-pub const HELIXPACK_ERR_UNSUPPORTED: i32 = 6;
-pub const HELIXPACK_ERR_CALLBACK: i32 = 7;
+mod contract;
+
+use contract::{
+    ExtractWrite, callback_status, error_code, plan_extract_write, validate_extract_arguments,
+    validate_list_arguments, validate_open_arguments,
+};
+pub use contract::{
+    HELIXPACK_ERR_BUFFER_TOO_SMALL, HELIXPACK_ERR_CALLBACK, HELIXPACK_ERR_CORRUPT,
+    HELIXPACK_ERR_INVALID_ARGUMENT, HELIXPACK_ERR_IO, HELIXPACK_ERR_NOT_FOUND,
+    HELIXPACK_ERR_UNSUPPORTED, HELIXPACK_OK,
+};
 
 pub struct HelixpackArchive {
     archive: Mutex<Archive>,
@@ -38,29 +40,10 @@ fn lock_archive(archive: &HelixpackArchive) -> Result<MutexGuard<'_, Archive>, i
     archive.archive.lock().map_err(|_| HELIXPACK_ERR_CORRUPT)
 }
 
-fn error_code(err: Error) -> i32 {
-    match err {
-        Error::Io(_) => HELIXPACK_ERR_IO,
-        Error::Truncated
-        | Error::InvalidMagic
-        | Error::InvalidHeader(_)
-        | Error::InvalidFooter(_)
-        | Error::CorruptMetadata
-        | Error::InvalidLayout(_)
-        | Error::CorruptBlock { .. }
-        | Error::DigestMismatch
-        | Error::RecordIndexMismatch(_) => HELIXPACK_ERR_CORRUPT,
-        Error::UnsupportedCodec(_)
-        | Error::UnsupportedContentKind(_)
-        | Error::UnsupportedVersion { .. } => HELIXPACK_ERR_UNSUPPORTED,
-        Error::RecordNotFound => HELIXPACK_ERR_NOT_FOUND,
-        Error::Usage(_) => HELIXPACK_ERR_INVALID_ARGUMENT,
-    }
-}
-
 fn open_impl(path: *const c_char, out: *mut *mut HelixpackArchive) -> i32 {
-    if path.is_null() || out.is_null() {
-        return HELIXPACK_ERR_INVALID_ARGUMENT;
+    let status = validate_open_arguments(path.is_null(), out.is_null());
+    if status != HELIXPACK_OK {
+        return status;
     }
     unsafe {
         *out = ptr::null_mut();
@@ -95,8 +78,9 @@ fn list_impl(
     callback: HelixpackRecordCallback,
     ctx: *mut c_void,
 ) -> i32 {
-    if archive.is_null() {
-        return HELIXPACK_ERR_INVALID_ARGUMENT;
+    let status = validate_list_arguments(archive.is_null(), callback.is_some());
+    if status != HELIXPACK_OK {
+        return status;
     }
     let callback = match callback {
         Some(callback) => callback,
@@ -119,8 +103,9 @@ fn list_impl(
             name_len: record.name.len(),
         };
         let result = unsafe { callback(ctx, &view) };
-        if result != 0 {
-            return HELIXPACK_ERR_CALLBACK;
+        let status = callback_status(result);
+        if status != HELIXPACK_OK {
+            return status;
         }
     }
     HELIXPACK_OK
@@ -133,8 +118,10 @@ fn extract_impl(
     out_len: usize,
     written: *mut usize,
 ) -> i32 {
-    if archive.is_null() || written.is_null() || (out.is_null() && out_len != 0) {
-        return HELIXPACK_ERR_INVALID_ARGUMENT;
+    let status =
+        validate_extract_arguments(archive.is_null(), written.is_null(), out.is_null(), out_len);
+    if status != HELIXPACK_OK {
+        return status;
     }
     unsafe {
         *written = 0;
@@ -154,18 +141,13 @@ fn extract_impl(
     unsafe {
         *written = required;
     }
-    if out.is_null() {
-        return if required == 0 {
-            HELIXPACK_OK
-        } else {
-            HELIXPACK_ERR_BUFFER_TOO_SMALL
-        };
-    }
-    if out_len < required {
-        return HELIXPACK_ERR_BUFFER_TOO_SMALL;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), out, required);
+    match plan_extract_write(out.is_null(), out_len, required) {
+        ExtractWrite::Return(status) => {
+            return status;
+        }
+        ExtractWrite::Copy => unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out, required);
+        },
     }
     HELIXPACK_OK
 }

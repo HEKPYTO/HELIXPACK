@@ -5,10 +5,11 @@ use std::path::Path;
 use crate::codec;
 use crate::error::Error;
 use crate::format::{
-    BLOCK_ENTRY_LEN, BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header,
-    MIN_ARCHIVE_LEN, RecordMeta, decode_block_entry, decode_footer, metadata_crc32c, parse_header,
-    parse_record_index,
+    BlockEntry, ContentKind, FOOTER_LEN, Footer, HEADER_LEN, Header, RecordMeta, decode_footer,
+    metadata_crc32c,
 };
+
+use super::layout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selector<'a> {
@@ -38,44 +39,17 @@ impl Archive {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        if file_len < MIN_ARCHIVE_LEN as u64 {
-            return Err(Error::Truncated);
-        }
-        let footer_offset = file_len - FOOTER_LEN as u64;
+        let footer_offset = layout::footer_offset(file_len)?;
         let mut footer_bytes = [0u8; FOOTER_LEN];
         read_at(&mut file, footer_offset, &mut footer_bytes)?;
         let footer = decode_footer(&footer_bytes)?;
-
-        let table_len = footer
-            .block_count
-            .checked_mul(BLOCK_ENTRY_LEN as u64)
-            .ok_or(Error::InvalidLayout("block table size overflow"))?;
-        if footer.block_table_offset < HEADER_LEN as u64 {
-            return Err(Error::InvalidLayout("block table overlaps header"));
-        }
-        let expected_index_offset = footer
-            .block_table_offset
-            .checked_add(table_len)
-            .ok_or(Error::InvalidLayout("block table offset overflow"))?;
-        if expected_index_offset != footer.record_index_offset {
-            return Err(Error::InvalidLayout(
-                "record index offset does not follow block table",
-            ));
-        }
-        if footer.record_index_offset > footer_offset {
-            return Err(Error::InvalidLayout("record index extends past footer"));
-        }
-        let index_len = footer_offset - footer.record_index_offset;
-        let table_len_usize = usize::try_from(table_len)
-            .map_err(|_| Error::InvalidLayout("block table too large"))?;
-        let index_len_usize = usize::try_from(index_len)
-            .map_err(|_| Error::InvalidLayout("record index too large"))?;
+        let sections = layout::archive_sections(&footer, file_len)?;
 
         let mut header_bytes = [0u8; HEADER_LEN];
         read_at(&mut file, 0, &mut header_bytes)?;
-        let mut table_bytes = vec![0u8; table_len_usize];
+        let mut table_bytes = vec![0u8; sections.table_len];
         read_at(&mut file, footer.block_table_offset, &mut table_bytes)?;
-        let mut index_bytes = vec![0u8; index_len_usize];
+        let mut index_bytes = vec![0u8; sections.index_len];
         read_at(&mut file, footer.record_index_offset, &mut index_bytes)?;
 
         let computed_crc = metadata_crc32c(
@@ -88,63 +62,21 @@ impl Archive {
             return Err(Error::CorruptMetadata);
         }
 
-        let header = parse_header(&header_bytes)?;
-        let mut entries = Vec::with_capacity(table_len_usize / BLOCK_ENTRY_LEN);
-        let mut data_offsets = Vec::with_capacity(table_len_usize / BLOCK_ENTRY_LEN);
-        let mut expected_source = 0u64;
-        let mut expected_data = HEADER_LEN as u64;
-        let (chunks, remainder) = table_bytes.as_chunks::<BLOCK_ENTRY_LEN>();
-        if !remainder.is_empty() {
-            return Err(Error::InvalidLayout("block entry size mismatch"));
-        }
-        for chunk in chunks {
-            let entry = decode_block_entry(*chunk);
-            if entry.raw_len == 0 {
-                return Err(Error::InvalidLayout("block raw length must be positive"));
-            }
-            if entry.stored_len == 0 {
-                return Err(Error::InvalidLayout("block stored length must be positive"));
-            }
-            if entry.source_offset != expected_source {
-                return Err(Error::InvalidLayout(
-                    "block source offsets are not contiguous",
-                ));
-            }
-            codec::validate_codec_id(entry.codec_id, header.content_kind)?;
-            data_offsets.push(expected_data);
-            expected_data = expected_data
-                .checked_add(entry.stored_len)
-                .ok_or(Error::InvalidLayout("block data offset overflow"))?;
-            expected_source = expected_source
-                .checked_add(entry.raw_len)
-                .ok_or(Error::InvalidLayout("source offset overflow"))?;
-            entries.push(entry);
-        }
-        if expected_data != footer.block_table_offset {
-            return Err(Error::InvalidLayout(
-                "block data does not reach block table",
-            ));
-        }
-        if expected_source != footer.original_len {
-            return Err(Error::InvalidLayout(
-                "block lengths do not match original length",
-            ));
-        }
-        if footer.block_count == 0 && (footer.original_len != 0 || footer.record_count != 0) {
-            return Err(Error::InvalidLayout("empty archive has data"));
-        }
-        let records = parse_record_index(&index_bytes, footer.record_count, footer.original_len)?;
-        if header.content_kind == ContentKind::Generic && !records.is_empty() {
-            return Err(Error::InvalidLayout("generic archive has records"));
-        }
+        let metadata = layout::validate_archive_metadata(
+            &header_bytes,
+            &table_bytes,
+            &index_bytes,
+            &footer_bytes,
+            file_len,
+        )?;
         Ok(Archive {
             file,
             file_len,
-            header,
-            entries,
-            data_offsets,
-            records,
-            footer,
+            header: metadata.header,
+            entries: metadata.entries,
+            data_offsets: metadata.data_offsets,
+            records: metadata.records,
+            footer: metadata.footer,
         })
     }
 
@@ -261,26 +193,26 @@ impl Archive {
                 .source_offset
                 .checked_add(entry.raw_len)
                 .ok_or(Error::InvalidLayout("block bounds overflow"))?;
-            let overlap_start = entry.source_offset.max(record.source_offset);
-            let overlap_end = block_end.min(record_end);
-            if overlap_start >= overlap_end {
+            let Some(overlap) = layout::block_overlap(
+                record.source_offset,
+                record_end,
+                entry.source_offset,
+                block_end,
+            ) else {
                 continue;
-            }
+            };
             let stored = self.read_stored(block_index)?;
-            let local_start = overlap_start - entry.source_offset;
-            let local_end = overlap_end - entry.source_offset;
             let mut block_pos = 0u64;
             decode_checked_to(&entry, &stored, block_index as u64, &mut |chunk| {
                 let chunk_end = block_pos
                     .checked_add(chunk.len() as u64)
                     .ok_or(Error::InvalidLayout("length overflow"))?;
-                let take_start = block_pos.max(local_start);
-                let take_end = chunk_end.min(local_end);
-                if take_start < take_end {
-                    let start = usize::try_from(take_start - block_pos)
-                        .map_err(|_| Error::InvalidLayout("offset too large"))?;
-                    let end = usize::try_from(take_end - block_pos)
-                        .map_err(|_| Error::InvalidLayout("offset too large"))?;
+                if let Some((start, end)) = layout::select_overlap_slice(
+                    block_pos,
+                    chunk_end,
+                    overlap.local_start,
+                    overlap.local_end,
+                )? {
                     let slice = chunk.get(start..end).ok_or(Error::CorruptBlock {
                         block: block_index as u64,
                         reason: "block shorter than raw length",

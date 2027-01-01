@@ -39,16 +39,45 @@ jobs:
         with:
           command: check
 
-  archive:
-    runs-on: ubuntu-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - run: |
+          test "$(rustc -vV | awk '/^host: /{print $2}')" = "${{ matrix.target }}"
+      - run: cargo test --locked
       - run: cargo build --locked
       - run: cargo build --release --locked
       - run: ./scripts/check-c-abi.sh
       - run: ./scripts/fetch-ecoli.sh
+      - run: ./scripts/fetch-fastq.sh
       - run: ./scripts/roundtrip-corpus.sh
       - run: ./scripts/check-determinism.sh
-      - run: ./scripts/check-bench.sh
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: ./scripts/check-bench.sh
+      - run: |
+          bin=target/release/helixpack
+          "$bin" --version
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '>smoke\nACGTACGT\n' > "$tmp/input.fa"
+          "$bin" compress -o "$tmp/input.hlx" "$tmp/input.fa"
+          "$bin" test "$tmp/input.hlx"
+          "$bin" decompress -o "$tmp/output.fa" "$tmp/input.hlx"
+          cmp "$tmp/input.fa" "$tmp/output.fa"

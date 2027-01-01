@@ -2,14 +2,16 @@
 
 - [golden.rs](golden.rs) pins the synthetic IUPAC FASTA golden vector, its record index, committed
   corrupt and truncated vectors, every byte flip, every truncation, empty and generic roundtrips,
-  determinism across `threads` option values, and multi-block FASTA splitting.
+  thread count validation, multi-block determinism for generic and FASTA inputs across thread
+  counts, and multi-block FASTA splitting.
 - [hardening.rs](hardening.rs) covers crafted huge record and block lengths, chunked streaming for
   repeated FASTA runs and FASTQ RLE quality, footer digest validation during decompression with repaired
   metadata CRC, and malformed payload rejection for embedded line breaks, non-final header literals, and
   sequence lines starting with structural markers.
 - [cli.rs](cli.rs) exercises compress, decompress, test, list, info, and extract through the binary,
-  including atomic output behavior, every corrupt byte, block-boundary truncation, broken-pipe
-  handling, and usage versus I/O exit codes.
+  including atomic output and failure recovery, preservation of an existing regular destination and
+  its permissions, symlink replacement, special-file rejection, every corrupt byte, block-boundary
+  truncation, broken-pipe handling, multi-block thread determinism, and usage versus I/O exit codes.
 - [c_smoke.c](c_smoke.c) exercises the C ABI through `helixpack_open`, `helixpack_list`,
   `helixpack_extract`, and `helixpack_close`.
 - [codec.rs](codec.rs) pins the exact FASTA stream codec payload for a uniform block, covers raw
@@ -17,7 +19,8 @@
   a roundtrip corpus with FASTA record extraction.
 - [fastq.rs](fastq.rs) pins the exact FASTQ stream codec payload, covers quality raw and RLE modes,
   malformed payload rejection, wrapped sequences, CRLF, plus-line variants, empty records, malformed
-  trailing bytes, multi-block records, and record access.
+  trailing bytes, multi-block records, multi-block thread determinism and malformed fallback, and
+  record access.
 - [extract.rs](extract.rs) compares every extracted FASTA and FASTQ record against the reference
   input bytes and verifies block seeking on corrupted non-overlapping blocks.
 - [vectors](vectors) holds the committed golden inputs and archives.
@@ -41,3 +44,12 @@ terminator. The synthetic FASTA input
 covers every IUPAC ambiguity code, lowercase bases, gaps, LF and CRLF line
 endings, an empty sequence line, an empty record, irregular wrapping, a long header, and a final line
 without a terminator.
+
+## Fuzzing and limits
+
+Fuzzing complements these tests. [fuzz/README.md](../fuzz/README.md) lists the five targets
+`container_parser`, `block_decoder`, `record_index`, `cli_args`, and `archive_writer`; the workflow
+runs each target for 300 seconds. Threading tests cover thread count validation and deterministic
+multi-block archives across thread counts. Recovery tests cover failed writes, existing destination
+preservation, symlink replacement, and special-file handling. Tests and fuzzing do not replace
+external security review; no external audit is claimed.

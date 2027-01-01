@@ -18,3 +18,10 @@ and return errors instead of aborting. Decoders reject line breaks in FASTA head
 optional final LF, reject non-final FASTA header literals without LF, reject line breaks in sequence
 exceptions and quality content, reject FASTA sequence lines starting with `>`, and reject FASTQ
 sequence lines starting with `+` or `-`.
+
+Encoding compresses one block at a time in memory; compression threads operate on separate blocks.
+Decompression, verification, and extraction are sequential. Extraction materializes the selected
+record, so an oversized record can require memory proportional to its size. Modeled codec invariants
+for payload validation and streaming bounds are formally verified. Formal verification does not cover
+operating-system file I/O, command-line parser internals, or caller-supplied C callbacks; those rely
+on tests and fuzzing. No external security audit is claimed.

@@ -5,7 +5,8 @@ use helixpack::archive::{Archive, Options, Selector};
 use helixpack::codec::{CODEC_FASTQ_STREAM_V1, decode_block, encode_block};
 use helixpack::error::Error;
 use helixpack::format::{
-    BLOCK_ENTRY_LEN, ContentKind, FOOTER_LEN, decode_block_entry, decode_footer, encode_varint,
+    BLOCK_ENTRY_LEN, BLOCK_TARGET, ContentKind, FOOTER_LEN, decode_block_entry, decode_footer,
+    encode_varint,
 };
 
 fn vector_path(name: &str) -> PathBuf {
@@ -243,9 +244,31 @@ fn fastq_multi_block_roundtrip_and_ordinal_access() {
         input.push(b'\n');
     }
     let mut produced = Vec::new();
-    let summary = Archive::create(&input[..], &mut produced, Options::default()).expect("create");
+    let summary = Archive::create(
+        &input[..],
+        &mut produced,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create");
     assert!(summary.block_count >= 2);
     assert_eq!(summary.record_count, 15_000);
+    for threads in [2, 4, 8] {
+        let mut threaded = Vec::new();
+        let threaded_summary = Archive::create(
+            &input[..],
+            &mut threaded,
+            Options {
+                content_kind: None,
+                threads,
+            },
+        )
+        .expect("create threaded");
+        assert_eq!(threaded_summary.block_count, summary.block_count);
+        assert_eq!(threaded, produced);
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("multi.hlx");
     fs::write(&path, &produced).expect("write");
@@ -255,6 +278,50 @@ fn fastq_multi_block_roundtrip_and_ordinal_access() {
         .read_record(Selector::Ordinal(12_345))
         .expect("record");
     assert!(record.starts_with(b"@r12345\n"));
+    let mut restored = Vec::new();
+    archive.decompress_to(&mut restored).expect("decompress");
+    assert_eq!(restored, input);
+}
+
+#[test]
+fn fastq_malformed_fallback_multi_block_threads_are_identical() {
+    let mut input = b"@broken\n".to_vec();
+    let line = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n";
+    while input.len() <= BLOCK_TARGET {
+        input.extend_from_slice(line);
+    }
+    let mut produced = Vec::new();
+    let summary = Archive::create(
+        &input[..],
+        &mut produced,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create serial");
+    assert_eq!(summary.content_kind, ContentKind::Fastq);
+    assert!(summary.block_count >= 2);
+    assert_eq!(summary.record_count, 0);
+    for threads in [2, 4, 8] {
+        let mut threaded = Vec::new();
+        let threaded_summary = Archive::create(
+            &input[..],
+            &mut threaded,
+            Options {
+                content_kind: None,
+                threads,
+            },
+        )
+        .expect("create threaded");
+        assert_eq!(threaded_summary.block_count, summary.block_count);
+        assert_eq!(threaded, produced);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("malformed-fallback.hlx");
+    fs::write(&path, &produced).expect("write archive");
+    let mut archive = Archive::open(&path).expect("open archive");
+    archive.verify().expect("verify archive");
     let mut restored = Vec::new();
     archive.decompress_to(&mut restored).expect("decompress");
     assert_eq!(restored, input);

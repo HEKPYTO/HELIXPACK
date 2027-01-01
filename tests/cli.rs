@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use helixpack::format::{FOOTER_LEN, decode_footer};
+use helixpack::archive::MAX_THREADS;
+use helixpack::format::{BLOCK_TARGET, FOOTER_LEN, HEADER_LEN, decode_footer, metadata_crc32c};
 
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_helixpack"))
@@ -18,6 +19,26 @@ fn vector_path(name: &str) -> std::path::PathBuf {
 
 fn run(args: &[&str]) -> Output {
     bin().args(args).output().expect("run helixpack")
+}
+
+fn entry_count(path: &Path) -> usize {
+    fs::read_dir(path)
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect::<Vec<_>>()
+        .len()
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, value: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(value)).expect("set mode");
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
 
 fn run_with_closed_stdout_pipe(args: &[&str]) -> Output {
@@ -113,6 +134,42 @@ fn cli_roundtrip_test_and_info() {
 }
 
 #[test]
+fn cli_multiblock_thread_counts_produce_identical_archives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("multiblock.bin");
+    let input_bytes: Vec<u8> = (0..=255u8).cycle().take(BLOCK_TARGET + 4096).collect();
+    fs::write(&input, &input_bytes).expect("write input");
+    let one = dir.path().join("one.hlx");
+    let output = run(&[
+        "compress",
+        "-t",
+        "1",
+        "-o",
+        one.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert!(output.status.success());
+    let reference = fs::read(&one).expect("read reference");
+    for (flag, threads) in [("--threads", "2"), ("-t", "4"), ("-t", "8")] {
+        let archive = dir.path().join(format!("threads-{threads}.hlx"));
+        let output = run(&[
+            "compress",
+            flag,
+            threads,
+            "-o",
+            archive.to_str().expect("path"),
+            input.to_str().expect("path"),
+        ]);
+        assert!(output.status.success());
+        assert_eq!(fs::read(&archive).expect("read archive"), reference);
+    }
+    let output = run(&["test", one.to_str().expect("path")]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("OK: 2 blocks"));
+}
+
+#[test]
 fn cli_thread_counts_produce_identical_archives() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input = vector_path("iupac.fa");
@@ -160,6 +217,8 @@ fn cli_corrupt_input_fails_without_partial_output() {
     assert_eq!(entries.len(), 1);
 
     fs::write(&output_path, b"keep").expect("write existing output");
+    #[cfg(unix)]
+    set_mode(&output_path, 0o640);
     let output = run(&[
         "decompress",
         "-o",
@@ -168,11 +227,62 @@ fn cli_corrupt_input_fails_without_partial_output() {
     ]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(fs::read(&output_path).expect("read output"), b"keep");
-    let entries: Vec<_> = fs::read_dir(dir.path())
-        .expect("read dir")
-        .map(|entry| entry.expect("entry").file_name())
-        .collect();
-    assert_eq!(entries.len(), 2);
+    #[cfg(unix)]
+    assert_eq!(mode(&output_path), 0o640);
+    assert_eq!(entry_count(dir.path()), 2);
+}
+
+#[test]
+fn cli_failed_decompress_preserves_existing_destination() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output_path = dir.path().join("out.fa");
+    let output_arg = output_path.to_str().expect("path");
+    fs::write(&output_path, b"keep").expect("write existing output");
+    #[cfg(unix)]
+    set_mode(&output_path, 0o640);
+
+    let truncated = vector_path("iupac-truncated.hlx");
+    let output = run(&[
+        "decompress",
+        "-o",
+        output_arg,
+        truncated.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("truncated"));
+    assert_eq!(fs::read(&output_path).expect("read output"), b"keep");
+    #[cfg(unix)]
+    assert_eq!(mode(&output_path), 0o640);
+    assert_eq!(entry_count(dir.path()), 1);
+
+    let mut mismatch = fs::read(vector_path("iupac.fa.hlx")).expect("read golden");
+    let footer_offset = mismatch.len() - FOOTER_LEN;
+    let footer = decode_footer(&mismatch[footer_offset..]).expect("footer");
+    mismatch[footer_offset + 52] ^= 0x01;
+    let table_start = footer.block_table_offset as usize;
+    let index_start = footer.record_index_offset as usize;
+    let crc = metadata_crc32c(
+        &mismatch[..HEADER_LEN],
+        &mismatch[table_start..index_start],
+        &mismatch[index_start..footer_offset],
+        &mismatch[footer_offset + 12..],
+    );
+    mismatch[footer_offset + 8..footer_offset + 12].copy_from_slice(&crc.to_le_bytes());
+    let mismatch_path = dir.path().join("mismatch.hlx");
+    fs::write(&mismatch_path, mismatch).expect("write mismatch archive");
+
+    let output = run(&[
+        "decompress",
+        "-o",
+        output_arg,
+        mismatch_path.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("digest mismatch"));
+    assert_eq!(fs::read(&output_path).expect("read output"), b"keep");
+    #[cfg(unix)]
+    assert_eq!(mode(&output_path), 0o640);
+    assert_eq!(entry_count(dir.path()), 2);
 }
 
 #[test]
@@ -295,6 +405,7 @@ fn cli_extract_reads_records_by_name_and_ordinal() {
     ]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(fs::read(&missing_out).expect("read keep"), b"keep");
+    assert_eq!(entry_count(dir.path()), 2);
 }
 
 #[test]
@@ -506,12 +617,11 @@ fn cli_extract_stdout_broken_pipe_fails() {
 #[cfg(unix)]
 #[test]
 fn cli_atomic_output_preserves_existing_permissions() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
     let input = vector_path("iupac.fa");
     let archive = dir.path().join("out.hlx");
     fs::write(&archive, b"old").expect("write old output");
-    fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).expect("set mode");
+    set_mode(&archive, 0o600);
     let output = run(&[
         "compress",
         "-o",
@@ -519,16 +629,33 @@ fn cli_atomic_output_preserves_existing_permissions() {
         input.to_str().expect("path"),
     ]);
     assert!(output.status.success());
-    let mode = fs::metadata(&archive)
-        .expect("metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
+    assert_eq!(mode(&archive), 0o600);
     assert_eq!(
         fs::read(&archive).expect("read archive"),
         fs::read(vector_path("iupac.fa.hlx")).expect("read golden")
     );
+    assert_eq!(entry_count(dir.path()), 1);
+}
+
+#[test]
+fn cli_missing_input_preserves_existing_destination() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output_path = dir.path().join("out.hlx");
+    fs::write(&output_path, b"keep").expect("write existing output");
+    #[cfg(unix)]
+    set_mode(&output_path, 0o640);
+    let missing = dir.path().join("missing.fa");
+    let output = run(&[
+        "compress",
+        "-o",
+        output_path.to_str().expect("path"),
+        missing.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&output_path).expect("read output"), b"keep");
+    #[cfg(unix)]
+    assert_eq!(mode(&output_path), 0o640);
+    assert_eq!(entry_count(dir.path()), 1);
 }
 
 #[cfg(unix)]
@@ -564,7 +691,7 @@ fn cli_output_rejects_directory() {
 
 #[cfg(unix)]
 #[test]
-fn cli_output_writes_through_symlink() {
+fn cli_output_replaces_symlink_atomically() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let input = vector_path("iupac.fa");
@@ -579,21 +706,66 @@ fn cli_output_writes_through_symlink() {
         input.to_str().expect("path"),
     ]);
     assert!(output.status.success());
-    assert!(
-        fs::symlink_metadata(&link)
-            .expect("link metadata")
-            .file_type()
-            .is_symlink()
-    );
+    let link_meta = fs::symlink_metadata(&link).expect("link metadata");
+    assert!(link_meta.file_type().is_file());
+    assert!(!link_meta.file_type().is_symlink());
     assert_eq!(
-        fs::read(&target).expect("read target"),
+        fs::read(&link).expect("read link"),
         fs::read(vector_path("iupac.fa.hlx")).expect("read golden")
     );
-    let entries: Vec<_> = fs::read_dir(dir.path())
-        .expect("read dir")
-        .map(|entry| entry.expect("entry").file_name())
-        .collect();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(fs::read(&target).expect("read target"), b"old");
+    assert_eq!(entry_count(dir.path()), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_output_rejects_socket() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = vector_path("iupac.fa");
+    let socket = dir.path().join("out.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind socket");
+    let output = run(&[
+        "compress",
+        "-o",
+        socket.to_str().expect("path"),
+        input.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("I/O error"));
+    assert!(
+        fs::symlink_metadata(&socket)
+            .expect("socket metadata")
+            .file_type()
+            .is_socket()
+    );
+    assert_eq!(entry_count(dir.path()), 1);
+}
+
+#[test]
+fn cli_parse_args_rejects_invalid_thread_counts() {
+    let zero = helixpack::cli::parse_args(["helixpack", "compress", "-t", "0", "input.fa"]);
+    let zero = zero.expect_err("zero threads");
+    assert!(
+        zero.to_string()
+            .contains(&format!("threads must be between 1 and {MAX_THREADS}"))
+    );
+    let too_many = (MAX_THREADS + 1).to_string();
+    let high = helixpack::cli::parse_args([
+        "helixpack",
+        "compress",
+        "--threads",
+        too_many.as_str(),
+        "input.fa",
+    ]);
+    let high = high.expect_err("too many threads");
+    assert!(
+        high.to_string()
+            .contains(&format!("threads must be between 1 and {MAX_THREADS}"))
+    );
+    helixpack::cli::parse_args(["helixpack", "compress", "-t", "1", "input.fa"])
+        .expect("valid thread count");
 }
 
 #[test]
@@ -603,6 +775,17 @@ fn cli_reports_usage_and_io_errors_with_expected_codes() {
     let output = run(&["compress", missing.to_str().expect("path")]);
     assert_eq!(output.status.code(), Some(1));
 
+    let expected = format!("helixpack: threads must be between 1 and {MAX_THREADS}\n");
     let output = run(&["compress", "-t", "0", missing.to_str().expect("path")]);
     assert_eq!(output.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+    let too_many = (MAX_THREADS + 1).to_string();
+    let output = run(&[
+        "compress",
+        "-t",
+        too_many.as_str(),
+        missing.to_str().expect("path"),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
 }

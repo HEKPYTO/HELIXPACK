@@ -9,9 +9,9 @@
 |---|---|
 | [format](format/README.md) | v1 constants, header, block table, record index, footer, varints, metadata checksum coverage |
 | [codec](codec/README.md) | raw, FASTA stream, and FASTQ stream block codecs |
-| [archive](archive/README.md) | writer, reader, verifier, record access |
-| [cli](cli/README.md) | command line parsing, atomic file output, exit codes |
-| [ffi](ffi.rs) | C ABI for open, list, extract, and close with mutex-serialized access and owned list snapshots |
+| [archive](archive/README.md) | writer, reader, verifier, record access, layout validation helpers |
+| [cli](cli/README.md) | command line parsing, atomic file output, exit codes, command and error contract helpers |
+| [ffi](ffi.rs) | C ABI for open, list, extract, and close with mutex-serialized access, owned list snapshots, and contract helpers |
 | [error](error/README.md) | typed errors and exit code mapping |
 
 `lib.rs` wires the modules and denies unsafe code outside the FFI module, and denies panic, unwrap,

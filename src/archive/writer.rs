@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::sync::{Arc, Mutex};
 
 use crate::archive::reader::Archive;
 use crate::codec;
@@ -8,6 +10,18 @@ use crate::format::{
     RecordMeta, encode_block_entry, encode_footer, encode_header, encode_record_entry,
     metadata_crc32c,
 };
+
+pub const MAX_THREADS: usize = 256;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const THREADS_RANGE_MESSAGE: &str = "threads must be between 1 and 256";
+const _: () = assert!(MAX_THREADS == 256);
+
+pub fn validate_threads(threads: usize) -> Result<(), Error> {
+    if threads == 0 || threads > MAX_THREADS {
+        return Err(Error::Usage(THREADS_RANGE_MESSAGE.into()));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -39,6 +53,7 @@ impl Archive {
         mut output: W,
         options: Options,
     ) -> Result<Summary, Error> {
+        validate_threads(options.threads)?;
         let mut first = [0u8; 1];
         let first_len = input.read(&mut first)?;
         let content_kind = match options.content_kind {
@@ -48,39 +63,32 @@ impl Archive {
         let header_bytes = encode_header(Header { content_kind });
         output.write_all(&header_bytes)?;
 
-        let mut hasher = blake3::Hasher::new();
-        let mut entries = Vec::new();
+        let mut writer = BlockWriter::new(&mut output, options.threads);
         let mut records = Vec::new();
-        let mut total_stored = 0u64;
         let total_raw = match content_kind {
-            ContentKind::Generic => write_generic(
-                &mut input,
-                first[..first_len].as_ref(),
-                0,
-                &mut output,
-                &mut entries,
-                &mut hasher,
-                &mut total_stored,
-            )?,
+            ContentKind::Generic => {
+                write_generic(&mut input, first[..first_len].as_ref(), 0, &mut writer)?
+            }
             ContentKind::Fasta => write_fasta(
                 &mut input,
                 first[..first_len].as_ref(),
-                &mut output,
-                &mut entries,
+                &mut writer,
                 &mut records,
-                &mut hasher,
-                &mut total_stored,
             )?,
             ContentKind::Fastq => write_fastq(
                 &mut input,
                 first[..first_len].as_ref(),
-                &mut output,
-                &mut entries,
+                &mut writer,
                 &mut records,
-                &mut hasher,
-                &mut total_stored,
             )?,
         };
+        writer.finish()?;
+        let BlockWriter {
+            entries,
+            hasher,
+            total_stored,
+            ..
+        } = writer;
 
         let block_table_offset = (HEADER_LEN as u64)
             .checked_add(total_stored)
@@ -142,6 +150,238 @@ impl Archive {
     }
 }
 
+struct PendingBlock {
+    kind: ContentKind,
+    raw: Vec<u8>,
+    source_offset: u64,
+}
+
+struct EncodedBlock {
+    source_offset: u64,
+    raw_len: u64,
+    stored_len: u64,
+    crc32c: u32,
+    codec_id: u32,
+    stored: Vec<u8>,
+}
+
+struct BlockWriter<'a, W: Write> {
+    output: &'a mut W,
+    threads: usize,
+    pending: Vec<PendingBlock>,
+    pending_bytes: usize,
+    entries: Vec<BlockEntry>,
+    hasher: blake3::Hasher,
+    total_stored: u64,
+}
+
+impl<'a, W: Write> BlockWriter<'a, W> {
+    fn new(output: &'a mut W, threads: usize) -> Self {
+        BlockWriter {
+            output,
+            threads,
+            pending: Vec::with_capacity(threads),
+            pending_bytes: 0,
+            entries: Vec::new(),
+            hasher: blake3::Hasher::new(),
+            total_stored: 0,
+        }
+    }
+
+    fn write_block(
+        &mut self,
+        kind: ContentKind,
+        raw: &mut Vec<u8>,
+        source_offset: u64,
+    ) -> Result<(), Error> {
+        self.hasher.update(raw);
+        if self.threads == 1 {
+            return self.write_serial(kind, raw, source_offset);
+        }
+        let raw = std::mem::take(raw);
+        let raw_len = raw.len();
+        self.pending.push(PendingBlock {
+            kind,
+            raw,
+            source_offset,
+        });
+        self.pending_bytes = self.pending_bytes.saturating_add(raw_len);
+        if self.pending.len() >= self.threads || self.pending_bytes >= MAX_PENDING_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn write_serial(
+        &mut self,
+        kind: ContentKind,
+        raw: &[u8],
+        source_offset: u64,
+    ) -> Result<(), Error> {
+        let (codec_id, stored) = codec::encode_block(kind, raw);
+        let raw_len = raw.len() as u64;
+        let stored_len = stored.len() as u64;
+        let entry = BlockEntry {
+            source_offset,
+            raw_len,
+            stored_len,
+            crc32c: crc32c::crc32c(&stored),
+            codec_id,
+        };
+        self.output.write_all(&stored)?;
+        self.total_stored = self
+            .total_stored
+            .checked_add(stored_len)
+            .ok_or(Error::InvalidLayout("stored length overflow"))?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    fn write_encoded(&mut self, block: EncodedBlock) -> Result<(), Error> {
+        let EncodedBlock {
+            source_offset,
+            raw_len,
+            stored_len,
+            crc32c,
+            codec_id,
+            stored,
+        } = block;
+        let entry = BlockEntry {
+            source_offset,
+            raw_len,
+            stored_len,
+            crc32c,
+            codec_id,
+        };
+        self.output.write_all(&stored)?;
+        self.total_stored = self
+            .total_stored
+            .checked_add(stored_len)
+            .ok_or(Error::InvalidLayout("stored length overflow"))?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.pending_bytes = 0;
+        if self.pending.len() == 1 {
+            let Some(job) = self.pending.pop() else {
+                return Ok(());
+            };
+            let block = process_block(job)?;
+            return self.write_encoded(block);
+        }
+        let jobs = std::mem::replace(&mut self.pending, Vec::with_capacity(self.threads));
+        let blocks = process_batch(jobs)?;
+        for block in blocks {
+            self.write_encoded(block)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        self.flush()
+    }
+}
+
+fn process_block(job: PendingBlock) -> Result<EncodedBlock, Error> {
+    let PendingBlock {
+        kind,
+        raw,
+        source_offset,
+    } = job;
+    let raw_len = raw.len() as u64;
+    let (codec_id, stored) = codec::encode_block(kind, &raw);
+    let crc32c = crc32c::crc32c(&stored);
+    let stored_len = stored.len() as u64;
+    let stored = match stored {
+        Cow::Owned(bytes) => bytes,
+        Cow::Borrowed(_) => raw,
+    };
+    Ok(EncodedBlock {
+        source_offset,
+        raw_len,
+        stored_len,
+        crc32c,
+        codec_id,
+        stored,
+    })
+}
+
+fn process_batch(jobs: Vec<PendingBlock>) -> Result<Vec<EncodedBlock>, Error> {
+    std::thread::scope(|scope| {
+        let count = jobs.len();
+        let slots: Vec<Arc<Mutex<Option<PendingBlock>>>> = jobs
+            .into_iter()
+            .map(|job| Arc::new(Mutex::new(Some(job))))
+            .collect();
+        let mut handles = Vec::with_capacity(count);
+        let mut fallback = Vec::new();
+        let mut results: Vec<Option<Result<EncodedBlock, Error>>> =
+            (0..count).map(|_| None).collect();
+        for (index, slot) in slots.iter().enumerate() {
+            let worker_slot = Arc::clone(slot);
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let job = match worker_slot.lock() {
+                    Ok(mut guard) => guard.take(),
+                    Err(_) => None,
+                };
+                match job {
+                    Some(job) => process_block(job),
+                    None => Err(Error::Io(std::io::Error::other(
+                        "compression worker failed",
+                    ))),
+                }
+            });
+            match spawned {
+                Ok(handle) => handles.push((index, handle)),
+                Err(_) => match slot.lock() {
+                    Ok(mut guard) => match guard.take() {
+                        Some(job) => fallback.push((index, job)),
+                        None => {
+                            results[index] = Some(Err(Error::Io(std::io::Error::other(
+                                "compression worker failed",
+                            ))));
+                        }
+                    },
+                    Err(_) => {
+                        results[index] = Some(Err(Error::Io(std::io::Error::other(
+                            "compression worker failed",
+                        ))));
+                    }
+                },
+            }
+        }
+        for (index, handle) in handles {
+            results[index] = Some(match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(Error::Io(std::io::Error::other(
+                    "compression worker failed",
+                ))),
+            });
+        }
+        for (index, job) in fallback {
+            results[index] = Some(process_block(job));
+        }
+        let mut blocks = Vec::with_capacity(count);
+        for result in results {
+            match result {
+                Some(Ok(block)) => blocks.push(block),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(Error::Io(std::io::Error::other(
+                        "compression worker failed",
+                    )));
+                }
+            }
+        }
+        Ok(blocks)
+    })
+}
+
 fn detect_kind(first_len: usize, first_byte: u8) -> ContentKind {
     if first_len == 1 && first_byte == b'>' {
         ContentKind::Fasta
@@ -156,106 +396,53 @@ fn write_generic<R: Read, W: Write>(
     input: &mut R,
     first: &[u8],
     start_offset: u64,
-    output: &mut W,
-    entries: &mut Vec<BlockEntry>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
+    writer: &mut BlockWriter<'_, W>,
 ) -> Result<u64, Error> {
-    let mut block = Vec::with_capacity(BLOCK_TARGET);
+    let mut block = Vec::new();
     block.extend_from_slice(first);
     let mut total_raw = 0u64;
+    let mut buf = [0u8; 64 * 1024];
     loop {
         if block.len() == BLOCK_TARGET {
             let source_offset = start_offset
                 .checked_add(total_raw)
                 .ok_or(Error::InvalidLayout("source offset overflow"))?;
-            write_raw_block(output, &block, source_offset, entries, hasher, total_stored)?;
+            let block_len = block.len() as u64;
+            writer.write_block(ContentKind::Generic, &mut block, source_offset)?;
             total_raw = total_raw
-                .checked_add(block.len() as u64)
+                .checked_add(block_len)
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
             block.clear();
         }
-        let old_len = block.len();
-        block.resize(BLOCK_TARGET, 0);
-        let n = input.read(&mut block[old_len..BLOCK_TARGET])?;
-        block.truncate(old_len + n);
+        let remaining = BLOCK_TARGET - block.len();
+        let want = remaining.min(buf.len());
+        let n = input.read(&mut buf[..want])?;
         if n == 0 {
             break;
+        }
+        block.extend_from_slice(&buf[..n]);
+        if block.len() >= 1024 * 1024 && block.capacity() < BLOCK_TARGET {
+            block.reserve_exact(BLOCK_TARGET - block.len());
         }
     }
     if !block.is_empty() {
         let source_offset = start_offset
             .checked_add(total_raw)
             .ok_or(Error::InvalidLayout("source offset overflow"))?;
-        write_raw_block(output, &block, source_offset, entries, hasher, total_stored)?;
+        let block_len = block.len() as u64;
+        writer.write_block(ContentKind::Generic, &mut block, source_offset)?;
         total_raw = total_raw
-            .checked_add(block.len() as u64)
+            .checked_add(block_len)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
     }
     Ok(total_raw)
 }
 
-fn write_raw_block<W: Write>(
-    output: &mut W,
-    raw: &[u8],
-    source_offset: u64,
-    entries: &mut Vec<BlockEntry>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
-) -> Result<(), Error> {
-    hasher.update(raw);
-    let len = raw.len() as u64;
-    let entry = BlockEntry {
-        source_offset,
-        raw_len: len,
-        stored_len: len,
-        crc32c: crc32c::crc32c(raw),
-        codec_id: codec::CODEC_RAW,
-    };
-    output.write_all(raw)?;
-    *total_stored = total_stored
-        .checked_add(len)
-        .ok_or(Error::InvalidLayout("stored length overflow"))?;
-    entries.push(entry);
-    Ok(())
-}
-
-fn write_block<W: Write>(
-    kind: ContentKind,
-    output: &mut W,
-    raw: &[u8],
-    source_offset: u64,
-    entries: &mut Vec<BlockEntry>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
-) -> Result<(), Error> {
-    hasher.update(raw);
-    let (codec_id, stored) = codec::encode_block(kind, raw);
-    let raw_len = raw.len() as u64;
-    let stored_len = stored.len() as u64;
-    let entry = BlockEntry {
-        source_offset,
-        raw_len,
-        stored_len,
-        crc32c: crc32c::crc32c(&stored),
-        codec_id,
-    };
-    output.write_all(&stored)?;
-    *total_stored = total_stored
-        .checked_add(stored_len)
-        .ok_or(Error::InvalidLayout("stored length overflow"))?;
-    entries.push(entry);
-    Ok(())
-}
-
 fn write_fasta<R: Read, W: Write>(
     input: &mut R,
     first: &[u8],
-    output: &mut W,
-    entries: &mut Vec<BlockEntry>,
+    writer: &mut BlockWriter<'_, W>,
     records: &mut Vec<RecordMeta>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
 ) -> Result<u64, Error> {
     let kind = ContentKind::Fasta;
     let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
@@ -285,17 +472,10 @@ fn write_fasta<R: Read, W: Write>(
             });
         }
         if !block.is_empty() && block.len() + line.len() > BLOCK_TARGET {
-            write_block(
-                kind,
-                output,
-                &block,
-                flushed_bytes,
-                entries,
-                hasher,
-                total_stored,
-            )?;
+            let block_len = block.len() as u64;
+            writer.write_block(kind, &mut block, flushed_bytes)?;
             flushed_bytes = flushed_bytes
-                .checked_add(block.len() as u64)
+                .checked_add(block_len)
                 .ok_or(Error::InvalidLayout("raw length overflow"))?;
             block.clear();
         }
@@ -305,17 +485,10 @@ fn write_fasta<R: Read, W: Write>(
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
     }
     if !block.is_empty() {
-        write_block(
-            kind,
-            output,
-            &block,
-            flushed_bytes,
-            entries,
-            hasher,
-            total_stored,
-        )?;
+        let block_len = block.len() as u64;
+        writer.write_block(kind, &mut block, flushed_bytes)?;
         flushed_bytes = flushed_bytes
-            .checked_add(block.len() as u64)
+            .checked_add(block_len)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
     }
     if flushed_bytes != read_bytes {
@@ -339,11 +512,8 @@ enum RecordRead {
 fn write_fastq<R: Read, W: Write>(
     input: &mut R,
     first: &[u8],
-    output: &mut W,
-    entries: &mut Vec<BlockEntry>,
+    writer: &mut BlockWriter<'_, W>,
     records: &mut Vec<RecordMeta>,
-    hasher: &mut blake3::Hasher,
-    total_stored: &mut u64,
 ) -> Result<u64, Error> {
     let kind = ContentKind::Fastq;
     let mut reader = BufReader::new(Cursor::new(first.to_vec()).chain(input));
@@ -357,17 +527,10 @@ fn write_fastq<R: Read, W: Write>(
                 let record_len = bytes.len() as u64;
                 let record_start = read_bytes;
                 if !block.is_empty() && block.len() + bytes.len() > BLOCK_TARGET {
-                    write_block(
-                        kind,
-                        output,
-                        &block,
-                        flushed_bytes,
-                        entries,
-                        hasher,
-                        total_stored,
-                    )?;
+                    let block_len = block.len() as u64;
+                    writer.write_block(kind, &mut block, flushed_bytes)?;
                     flushed_bytes = flushed_bytes
-                        .checked_add(block.len() as u64)
+                        .checked_add(block_len)
                         .ok_or(Error::InvalidLayout("raw length overflow"))?;
                     block.clear();
                 }
@@ -383,30 +546,15 @@ fn write_fastq<R: Read, W: Write>(
             }
             RecordRead::Malformed { consumed } => {
                 if !block.is_empty() {
-                    write_block(
-                        kind,
-                        output,
-                        &block,
-                        flushed_bytes,
-                        entries,
-                        hasher,
-                        total_stored,
-                    )?;
+                    let block_len = block.len() as u64;
+                    writer.write_block(kind, &mut block, flushed_bytes)?;
                     flushed_bytes = flushed_bytes
-                        .checked_add(block.len() as u64)
+                        .checked_add(block_len)
                         .ok_or(Error::InvalidLayout("raw length overflow"))?;
                     block.clear();
                 }
                 let mut remainder = Cursor::new(consumed).chain(&mut reader);
-                let extra = write_generic(
-                    &mut remainder,
-                    &[],
-                    flushed_bytes,
-                    output,
-                    entries,
-                    hasher,
-                    total_stored,
-                )?;
+                let extra = write_generic(&mut remainder, &[], flushed_bytes, writer)?;
                 flushed_bytes = flushed_bytes
                     .checked_add(extra)
                     .ok_or(Error::InvalidLayout("raw length overflow"))?;
@@ -416,17 +564,10 @@ fn write_fastq<R: Read, W: Write>(
         }
     }
     if !block.is_empty() {
-        write_block(
-            kind,
-            output,
-            &block,
-            flushed_bytes,
-            entries,
-            hasher,
-            total_stored,
-        )?;
+        let block_len = block.len() as u64;
+        writer.write_block(kind, &mut block, flushed_bytes)?;
         flushed_bytes = flushed_bytes
-            .checked_add(block.len() as u64)
+            .checked_add(block_len)
             .ok_or(Error::InvalidLayout("raw length overflow"))?;
     }
     if flushed_bytes != read_bytes {

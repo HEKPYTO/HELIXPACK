@@ -21,6 +21,26 @@ pub(super) const TERM_CRLF: u8 = 2;
 
 pub(super) const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
+pub(super) fn stream_chunk_take(buffer_len: usize, remaining: usize) -> usize {
+    (STREAM_CHUNK_SIZE - buffer_len).min(remaining)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlockCodec {
+    Raw,
+    FastaStream,
+    FastqStream,
+}
+
+pub(super) fn classify_block_codec(codec_id: u32) -> Result<BlockCodec, Error> {
+    match codec_id {
+        CODEC_RAW => Ok(BlockCodec::Raw),
+        CODEC_FASTA_STREAM_V1 => Ok(BlockCodec::FastaStream),
+        CODEC_FASTQ_STREAM_V1 => Ok(BlockCodec::FastqStream),
+        other => Err(Error::UnsupportedCodec(other)),
+    }
+}
+
 pub fn validate_codec_id(codec_id: u32, kind: ContentKind) -> Result<(), Error> {
     match (kind, codec_id) {
         (_, CODEC_RAW) => Ok(()),
@@ -81,8 +101,8 @@ pub(crate) fn decode_block_to(
     block_index: u64,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    match codec_id {
-        CODEC_RAW => {
+    match classify_block_codec(codec_id)? {
+        BlockCodec::Raw => {
             if stored.len() as u64 != raw_len {
                 return Err(block_error(block_index, "raw block length mismatch"));
             }
@@ -91,9 +111,8 @@ pub(crate) fn decode_block_to(
             }
             Ok(())
         }
-        CODEC_FASTA_STREAM_V1 => fasta::decode_stream(stored, raw_len, block_index, sink),
-        CODEC_FASTQ_STREAM_V1 => fastq::decode_stream(stored, raw_len, block_index, sink),
-        other => Err(Error::UnsupportedCodec(other)),
+        BlockCodec::FastaStream => fasta::decode_stream(stored, raw_len, block_index, sink),
+        BlockCodec::FastqStream => fastq::decode_stream(stored, raw_len, block_index, sink),
     }
 }
 
@@ -261,37 +280,25 @@ pub(super) fn validate_sequence_streams(
     Ok(canonical_count)
 }
 
-pub(super) struct Emitter<'a> {
-    sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
-    buffer: Vec<u8>,
-    total: u64,
-    limit: u64,
-    block_index: u64,
+pub(super) struct StreamBudget {
+    pub(super) total: u64,
+    pub(super) limit: u64,
+    pub(super) block_index: u64,
 }
 
-impl<'a> Emitter<'a> {
-    pub(super) fn new(
-        sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
-        limit: u64,
-        block_index: u64,
-    ) -> Result<Self, Error> {
+impl StreamBudget {
+    pub(super) fn new(limit: u64, block_index: u64) -> Result<Self, Error> {
         if limit > isize::MAX as u64 {
             return Err(block_error(block_index, "decoded length overflow"));
         }
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(STREAM_CHUNK_SIZE)
-            .map_err(|_| block_error(block_index, "decoded buffer allocation failed"))?;
-        Ok(Emitter {
-            sink,
-            buffer,
+        Ok(StreamBudget {
             total: 0,
             limit,
             block_index,
         })
     }
 
-    fn account(&mut self, len: u64) -> Result<(), Error> {
+    pub(super) fn account(&mut self, len: u64) -> Result<(), Error> {
         let next = self
             .total
             .checked_add(len)
@@ -303,6 +310,35 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    pub(super) fn is_complete(&self) -> bool {
+        self.total == self.limit
+    }
+}
+
+pub(super) struct Emitter<'a> {
+    sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
+    buffer: Vec<u8>,
+    budget: StreamBudget,
+}
+
+impl<'a> Emitter<'a> {
+    pub(super) fn new(
+        sink: &'a mut dyn FnMut(&[u8]) -> Result<(), Error>,
+        limit: u64,
+        block_index: u64,
+    ) -> Result<Self, Error> {
+        let budget = StreamBudget::new(limit, block_index)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(STREAM_CHUNK_SIZE)
+            .map_err(|_| block_error(block_index, "decoded buffer allocation failed"))?;
+        Ok(Emitter {
+            sink,
+            buffer,
+            budget,
+        })
+    }
+
     fn flush(&mut self) -> Result<(), Error> {
         if !self.buffer.is_empty() {
             (self.sink)(&self.buffer)?;
@@ -312,7 +348,7 @@ impl<'a> Emitter<'a> {
     }
 
     pub(super) fn push_byte(&mut self, byte: u8) -> Result<(), Error> {
-        self.account(1)?;
+        self.budget.account(1)?;
         if self.buffer.len() == STREAM_CHUNK_SIZE {
             self.flush()?;
         }
@@ -324,11 +360,10 @@ impl<'a> Emitter<'a> {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.account(bytes.len() as u64)?;
+        self.budget.account(bytes.len() as u64)?;
         let mut rest = bytes;
         while !rest.is_empty() {
-            let space = STREAM_CHUNK_SIZE - self.buffer.len();
-            let take = space.min(rest.len());
+            let take = stream_chunk_take(self.buffer.len(), rest.len());
             self.buffer.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             if self.buffer.len() == STREAM_CHUNK_SIZE {
@@ -350,8 +385,11 @@ impl<'a> Emitter<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<(), Error> {
-        if self.total != self.limit {
-            return Err(block_error(self.block_index, "decoded length mismatch"));
+        if !self.budget.is_complete() {
+            return Err(block_error(
+                self.budget.block_index,
+                "decoded length mismatch",
+            ));
         }
         self.flush()
     }

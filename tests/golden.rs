@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use helixpack::archive::{Archive, Options, Selector};
+use helixpack::archive::{Archive, MAX_THREADS, Options, Selector};
 use helixpack::error::Error;
 use helixpack::format::{
     BLOCK_TARGET, ContentKind, FOOTER_LEN, HEADER_LEN, RecordMeta, decode_footer, metadata_crc32c,
@@ -249,6 +249,40 @@ fn empty_and_generic_roundtrip_and_determinism() {
 }
 
 #[test]
+fn invalid_thread_counts_are_rejected() {
+    let input = b">seq\nACGT\n";
+    let expected = format!("threads must be between 1 and {MAX_THREADS}");
+    for threads in [0, MAX_THREADS + 1] {
+        let mut produced = Vec::new();
+        let err = Archive::create(
+            &input[..],
+            &mut produced,
+            Options {
+                content_kind: None,
+                threads,
+            },
+        )
+        .expect_err("invalid threads");
+        assert!(produced.is_empty());
+        assert_eq!(err.to_string(), expected);
+        assert!(matches!(err, Error::Usage(_)));
+    }
+    let mut at_max = Vec::new();
+    Archive::create(
+        &input[..],
+        &mut at_max,
+        Options {
+            content_kind: None,
+            threads: MAX_THREADS,
+        },
+    )
+    .expect("max threads");
+    let mut default = Vec::new();
+    Archive::create(&input[..], &mut default, Options::default()).expect("default threads");
+    assert_eq!(at_max, default);
+}
+
+#[test]
 fn multi_block_fasta_roundtrip() {
     let mut input = Vec::with_capacity(BLOCK_TARGET + 64);
     input.extend_from_slice(b">synthetic multi block\n");
@@ -257,9 +291,31 @@ fn multi_block_fasta_roundtrip() {
         input.extend_from_slice(line);
     }
     let mut produced = Vec::new();
-    let summary = Archive::create(&input[..], &mut produced, Options::default()).expect("create");
+    let summary = Archive::create(
+        &input[..],
+        &mut produced,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create");
     assert!(summary.block_count >= 2);
     assert_eq!(summary.record_count, 1);
+    for threads in [2, 4, 8] {
+        let mut threaded = Vec::new();
+        let threaded_summary = Archive::create(
+            &input[..],
+            &mut threaded,
+            Options {
+                content_kind: None,
+                threads,
+            },
+        )
+        .expect("create threaded");
+        assert_eq!(threaded_summary.block_count, summary.block_count);
+        assert_eq!(threaded, produced);
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = write_temp(&dir, "multi.hlx", &produced);
     let mut archive = Archive::open(&path).expect("open multi");
@@ -271,4 +327,104 @@ fn multi_block_fasta_roundtrip() {
     assert_eq!(restored, input);
     let record = archive.read_record(Selector::Ordinal(0)).expect("record");
     assert_eq!(record, input);
+}
+
+#[test]
+fn multi_block_generic_thread_counts_are_identical() {
+    let input: Vec<u8> = (0..=255u8).cycle().take(BLOCK_TARGET + 4096).collect();
+    let mut produced = Vec::new();
+    let summary = Archive::create(
+        &input[..],
+        &mut produced,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create serial");
+    assert_eq!(summary.content_kind, ContentKind::Generic);
+    assert!(summary.block_count >= 2);
+    for threads in [2, 4, 8] {
+        let mut threaded = Vec::new();
+        let threaded_summary = Archive::create(
+            &input[..],
+            &mut threaded,
+            Options {
+                content_kind: None,
+                threads,
+            },
+        )
+        .expect("create threaded");
+        assert_eq!(threaded_summary.block_count, summary.block_count);
+        assert_eq!(threaded, produced);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_temp(&dir, "generic-threads.hlx", &produced);
+    let mut archive = Archive::open(&path).expect("open generic");
+    archive.verify().expect("verify generic");
+    let mut restored = Vec::new();
+    archive
+        .decompress_to(&mut restored)
+        .expect("decompress generic");
+    assert_eq!(restored, input);
+}
+
+struct SmallChunkReader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl std::io::Read for SmallChunkReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.data.len() - self.offset;
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let step = 1 + (self.offset % 7);
+        let n = buf.len().min(step).min(remaining);
+        buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn chunked_generic_reader_matches_slice_input() {
+    let input: Vec<u8> = (0..=255u8).cycle().take(BLOCK_TARGET + 17).collect();
+    let mut expected = Vec::new();
+    let expected_summary = Archive::create(
+        &input[..],
+        &mut expected,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create slice");
+    assert_eq!(expected_summary.content_kind, ContentKind::Generic);
+    assert_eq!(expected_summary.block_count, 2);
+    let mut produced = Vec::new();
+    let summary = Archive::create(
+        SmallChunkReader {
+            data: &input[..],
+            offset: 0,
+        },
+        &mut produced,
+        Options {
+            content_kind: None,
+            threads: 1,
+        },
+    )
+    .expect("create chunked");
+    assert_eq!(summary, expected_summary);
+    assert_eq!(produced, expected);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_temp(&dir, "chunked.hlx", &produced);
+    let mut archive = Archive::open(&path).expect("open chunked");
+    archive.verify().expect("verify chunked");
+    let mut restored = Vec::new();
+    archive
+        .decompress_to(&mut restored)
+        .expect("decompress chunked");
+    assert_eq!(restored, input);
 }

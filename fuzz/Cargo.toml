@@ -41,4 +41,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "archive_writer"
+path = "fuzz_targets/archive_writer.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

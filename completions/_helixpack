@@ -21,8 +21,8 @@ _helixpack() {
             case "$words[1]" in
                 compress)
                     _arguments \
-                        '-t[thread count (currently one thread)]:threads:' \
-                        '--threads[thread count (currently one thread)]:threads:' \
+                        '-t[thread count (1 to 256, deterministic output)]:threads:' \
+                        '--threads[thread count (1 to 256, deterministic output)]:threads:' \
                         '-o[output path]:output:_files' \
                         '--output[output path]:output:_files' \
                         '1:input:_files'

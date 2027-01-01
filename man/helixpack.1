@@ -1,4 +1,4 @@
-.TH HELIXPACK 1 "HelixPack 0.1.1" "User Commands"
+.TH HELIXPACK 1 "HelixPack 0.2.0" "User Commands"
 .SH NAME
 helixpack \- lossless, seekable archiver for FASTA and FASTQ files
 .SH SYNOPSIS
@@ -20,7 +20,8 @@ stream.
 Create an archive from
 .IR IN .
 .B \-t
-is accepted for compatibility; this release compresses on one thread.
+sets the number of compression threads from 1 to 256.
+Compression is deterministic: every valid thread count produces identical archive bytes.
 .B \-o
 writes to a file instead of standard output.
 .TP
@@ -51,22 +52,26 @@ Print format version, content kind, sizes, block count, record count, and digest
 .RB ( \-o " OUT" " | " \-\-stdout )
 .I IN
 Extract one record by name or zero-based ordinal. Reads only blocks overlapping the record, writes
-regular output files atomically when using
+output files atomically when using
 .BR \-o ,
 and writes nothing on error when using
 .BR \-\-stdout .
 .SH OPTIONS
 .TP
 .BR \-t ", " \-\-threads " N"
-Thread count option. Accepted for compatibility; this release compresses on one thread
-(default 1).
+Compress with
+.I N
+worker threads (1 to 256, default 1). Output bytes are identical for every thread count. Values
+outside 1 to 256 are usage errors.
 .TP
 .BR \-o ", " \-\-output " OUT"
 Write output to
 .IR OUT .
 Regular files use a temporary file in the destination directory and an atomic rename, which
-preserves the permissions of an existing regular destination. Symlinks, devices, and FIFOs are
-written directly without a temporary file.
+preserves the permissions of an existing regular destination. A symlink is replaced by a regular
+file through the same temporary file and atomic rename; the symlink target is unchanged and no
+permissions are copied from the symlink. On Unix, character devices and FIFOs are written directly
+without a temporary file. Other special files such as sockets and block devices are rejected.
 .TP
 .B \-\-stdout
 Write the extracted record to standard output.
@@ -88,6 +93,16 @@ Print help.
 .TP
 .BR \-V ", " \-\-version
 Print version.
+.SH LIMITS
+Compression is the only threaded command path. Decompression, verification, and extraction are
+sequential. Threaded compression flushes pending blocks at the thread count or 64 MiB of raw input,
+whichever comes first, and writes blocks in input order.
+.B helixpack
+accepts FASTA, FASTQ, and arbitrary byte streams only. FASTR and .genz archives are unsupported.
+There is no encryption, code signing, notarization, incremental append, or repair command.
+A failed write to a path leaves no partial destination and preserves an existing regular destination
+file. Archives are never modified in place. Recovery means restoring from the original input or a
+verified copy.
 .SH EXIT STATUS
 .TP
 .B 0
